@@ -365,6 +365,8 @@ async def _new_ass_context(browser, session: BrowserSession):
     """在内存创建会话并恢复存储；Playwright异常不允许带出负载。"""
     context = None
     try:
+        if session.cookie_only:
+            return await browser.new_context(storage_state=session.browser_state())
         snapshot = session.context_environment()
         options = _build_context_overrides(snapshot)
         for key in ("user_agent", "locale", "timezone_id"):
@@ -400,6 +402,8 @@ async def _new_task_page(context, session: Optional[BrowserSession] = None):
     seed_url = PRIMARY_ORIGIN + "/__ass_session_seed__"
     try:
         page = await context.new_page()
+        if session.cookie_only:
+            return page
         # 此导航由本地route完全应答，不向网站发送探针；真实页面脚本尚未运行。
         async def seed(route):
             await route.fulfill(status=200, content_type="text/html", body="<!doctype html>",

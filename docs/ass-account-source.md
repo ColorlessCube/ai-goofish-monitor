@@ -34,6 +34,12 @@ ASS_UNSPECIFIED_SAMESITE=reject
 - `ASS_ALLOW_MIXED=true`是明确接受新Cookie+旧页面组的代际风险；默认完整投影拒绝mixed。即使同Profile/producer或账号标签，也不证明同一个真实登录用户，切换来源/账号前要停任务、人工验证并评估原结果/失败状态，不自动清空业务数据。
 - Chrome的未指定SameSite在Playwright不能无损表达，默认报`ass_cookie_samesite_unrepresentable`，**不丢Cookie或静默改Lax**；只有用户明确接受语义归一后设置`ASS_UNSPECIFIED_SAMESITE=lax`。SameSite=None必须Secure；分区/非store0/重复物理身份等拒绝。
 
+## 可选 Cookie-only 消费方式
+
+默认 `ASS_SESSION_PROFILE=browser-session` 不变。仅在 ASS 已提供专用最小包、独立单项授权和固定账号引用之后，才可显式配置 `ASS_SESSION_PROFILE=cookie-only`；不允许混合会话或自动回退。此项部署只新增消费能力，不改现有任务或生产凭据。
+
+Cookie-only 只接受 `ass-cookie-session` schema 1。与完整包共用身份、观察时间、来源、Cookie 作用域/有效期和大小限制；不接受任何页面、设备环境、存储、请求头或页面基线字段。运行时仅用现有浏览器的默认环境与批准来源的 Cookie，不灌入页面存储，不进行额外的验证请求。独立 Key 的管理、停止规则和敏感信息保护保持原样。此格式需要生产端显式实现，不等同于旧字符串 Cookie 协议。
+
 ## 读取与恢复
 
 每次浏览器尝试前重新打开Key文件、access-status → metadata → value → metadata；固定Key ID/租户/单项授权、名称/UUID与前后版本，期限/撤销/权限/429/重定向/竞态失败立即停止，不盲目重试API、不读磁盘或旧缓存。HTTPS校验证书、禁跳转、trust_env=False，不承诺通过环境代理或.netrc。整体20秒期限，metadata/status 20KiB、value外层2MiB以容纳JSON转义，内层仍256KiB UTF8。

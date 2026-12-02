@@ -50,6 +50,66 @@ def settings(tmp_path):
     return module.AssSessionSettings('https://ass.invalid:18443', path, TENANT, SECRET, 'session.goofish.main')
 
 
+def minimal_bundle():
+    data = bundle()
+    data['format'] = 'ass-cookie-session'
+    del data['pages']
+    return data
+
+
+def test_cookie_only_projection_and_no_implicit_downgrade(settings):
+    data = minimal_bundle()
+    opt_in = replace(settings, session_profile='cookie-only')
+    with pytest.raises(module.AssCredentialsError, match='ass_session_format_mismatch'):
+        module.parse_session(json.dumps(data), settings, now=NOW)
+    with pytest.raises(module.AssCredentialsError, match='ass_session_format_mismatch'):
+        module.parse_session(json.dumps(bundle()), opt_in, now=NOW)
+    session = module.parse_session(json.dumps(data), opt_in, now=NOW)
+    assert session.cookie_only and not session.mixed
+    assert session.browser_state(now=NOW)['origins'] == []
+    assert len(session.browser_state(now=NOW)['cookies']) == 2
+    assert session.context_environment() == {'env': {}, 'headers': {}}
+    assert session.session_storage() == {}
+    assert 'COOKIE_DUMMY' not in repr(session)
+
+
+@pytest.mark.parametrize('field', ['pages', 'env', 'headers', 'storage', 'capture_mode', 'pages_observed_at', 'page_baseline_id'])
+def test_cookie_only_rejects_even_empty_extra_fields(settings, field):
+    data = minimal_bundle()
+    data[field] = []
+    with pytest.raises(module.AssCredentialsError, match='ass_session_invalid'):
+        module.parse_session(json.dumps(data), replace(settings, session_profile='cookie-only'), now=NOW)
+
+
+@pytest.mark.parametrize('case', ['foreign_cookie', 'public_suffix', 'partitioned', 'store', 'duplicate', 'cookie_control', 'expiry', 'source', 'account'])
+def test_cookie_only_preserves_cookie_and_identity_guards(settings, case):
+    data = minimal_bundle()
+    mutate(data, case)
+    with pytest.raises(module.AssCredentialsError, match='ass_session_invalid'):
+        module.parse_session(json.dumps(data), replace(settings, session_profile='cookie-only'), now=NOW)
+
+
+def test_cookie_only_rejects_invalidated_or_empty_bundle(settings):
+    opt_in = replace(settings, session_profile='cookie-only')
+    data = minimal_bundle()
+    with pytest.raises(module.AssCredentialsError, match='ass_session_invalidated'):
+        module.parse_session(json.dumps(dict(data, state='invalid')), opt_in, now=NOW)
+    with pytest.raises(module.AssCredentialsError, match='ass_cookie_missing'):
+        module.parse_session(json.dumps(dict(data, cookies=[])), opt_in, now=NOW)
+    with pytest.raises(ValueError):
+        replace(opt_in, allow_mixed=True).validate()
+
+
+def test_cookie_only_reads_only_the_existing_bound_secret(settings, monkeypatch):
+    opt_in = replace(settings, session_profile='cookie-only')
+    queue = responses(opt_in)
+    queue[2]['value'] = json.dumps(minimal_bundle())
+    paths = []
+    mock_http(monkeypatch, queue, paths)
+    assert module.AssSessionClient(opt_in).read().cookie_only
+    assert len(paths) == 4 and paths[1] == paths[3]
+
+
 def parsed(settings, version=1, mixed=False):
     return module.parse_session(json.dumps(bundle(version, mixed)), settings, now=NOW)
 
@@ -91,6 +151,7 @@ def mutate(d, case):
     elif case == 'account': d['account_id'] = 'different'
     elif case == 'site': d['site_id'] = 'different'
     elif case == 'foreign_cookie': d['cookies'][0]['domain'] = '.outside.invalid'
+    elif case == 'public_suffix': d['cookies'][0]['domain'] = '.com'
     elif case == 'partitioned': d['cookies'][0]['partitionKey'] = 'SENSITIVE_SENTINEL'
     elif case == 'store': d['cookies'][0]['storeId'] = '1'
     elif case == 'cookie_utf8': d['cookies'][0]['value'] = '汉' * 6000
