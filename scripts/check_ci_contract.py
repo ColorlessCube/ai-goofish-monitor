@@ -32,7 +32,8 @@ def load_workflow(raw):
 def check_workflow(value):
     require(value["name"] == "CI", "workflow_name")
     require(set(value["on"]) == {"push", "pull_request"}, "workflow_triggers")
-    require(value["on"]["push"]["branches"] == ["**"], "all_branch_checks")
+    require(value["on"]["push"] == {"branches": ["master"]}, "master_push_only")
+    require(value["on"]["pull_request"] == "", "full_pull_request_checks")
     require(value["permissions"] == {"contents": "read"}, "default_permissions")
     require(value["concurrency"]["cancel-in-progress"] == "${{ github.ref != 'refs/heads/master' }}", "master_not_cancelled")
     require("github.ref" in value["concurrency"]["group"], "concurrency_scope")

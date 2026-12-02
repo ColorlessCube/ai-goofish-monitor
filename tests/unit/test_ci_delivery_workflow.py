@@ -36,12 +36,14 @@ def test_environment_transaction_artifacts_are_not_release_inputs():
     assert {".env-write-*", "**/.env-write-*"} <= docker
 
 
-@pytest.mark.parametrize("variant", ["gate", "cancel", "artifact", "pin", "skip_backend", "skip_frontend", "secret_buildarg", "extra_push", "ignore_failure", "extra_scope"])
+@pytest.mark.parametrize("variant", ["duplicate_branch_push", "filtered_pr_checks", "gate", "cancel", "artifact", "pin", "skip_backend", "skip_frontend", "secret_buildarg", "extra_push", "ignore_failure", "extra_scope"])
 def test_contract_rejects_dangerous_workflow_drift(variant):
     helper = load_module("check_ci_contract")
     value = workflow()
     steps = value["jobs"]["image"]["steps"]
     by_id = {step.get("id"): step for step in steps}
+    if variant == "duplicate_branch_push": value["on"]["push"]["branches"] = ["**"]
+    if variant == "filtered_pr_checks": value["on"]["pull_request"] = {"paths": ["src/**"]}
     if variant == "gate": by_id["publish-manifest"]["if"] = "${{ always() }}"
     if variant == "cancel": value["concurrency"]["cancel-in-progress"] = "true"
     if variant == "artifact": steps.append({"uses": "actions/upload-artifact@v4"})
