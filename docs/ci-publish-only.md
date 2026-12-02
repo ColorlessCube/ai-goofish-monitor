@@ -3,7 +3,7 @@
 ## 安全边界
 
 - 唯一自动构建/发布入口是 `.github/workflows/ci.yml`。`delivery.yml`、`docker-image.yml` 仅保留手动触发的弃用提示，没有发布、部署或凭据操作；`claude.yml` 不变。
-- 所有分支 push 和 PR 执行真实非 live 后端测试、前端锁文件安装/构建、Linux amd64 release image 构建、OCI source/revision/platform 校验、Compose 模板解析与隔离 MCP smoke。
+- PR 和默认分支 master 的 push 执行真实非 live 后端测试、前端锁文件安装/构建、Linux amd64 release image 构建、OCI source/revision/platform 校验、Compose 模板解析与隔离 MCP smoke。普通分支 push 不重复触发；已打开的 PR 在提交更新时仍执行完整检查。
 - 只允许固定仓库 `ColorlessCube/ai-goofish-monitor` 的 **master 非删除 push** 发布，与 ASS 的固定默认分支 publish-only 契约一致。master 发布中途不会因新 push 被 concurrency 取消；普通分支、PR、其他仓库和删除事件不发布。本次只读核对发现 master 未配置 branch protection；因此不添加会让发布永久跳过的 `github.ref_protected` 前置条件，也不擅自修改远端保护规则。将来启用分支保护需要单独授权。
 - image job 内只构建一次，所有镜像检查通过后发布同一本地 `ai-goofish-monitor:tested` 镜像，不重建、不用大镜像 Artifact 中转。没有任何必需或可选 Artifact；日志和经审核 toolkit 输出构成清单通道。
 - 没有 deploy job，没有 CI-to-NAS WireGuard/SSH，不修改 GitHub settings/secrets 或 NAS。源码改变不等于 GitHub 已注册工作流已停用：本次不改 registered workflow 状态，也不触发 run。

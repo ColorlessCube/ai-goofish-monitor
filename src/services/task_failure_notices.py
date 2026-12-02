@@ -35,7 +35,7 @@ SOURCE_FAULTS = {
     **dict.fromkeys(('ass_secret_unavailable', 'ass_session_invalid', 'ass_session_invalidated',
                     'ass_mixed_requires_opt_in', 'ass_cookie_missing',
                     'ass_cookie_samesite_unrepresentable', 'ass_response_invalid'), _SOURCE_SESSION),
-    **dict.fromkeys(('ass_configuration_invalid', 'ass_key_file_invalid', 'ass_identity_mismatch',
+    **dict.fromkeys(('ass_configuration_invalid', 'ass_key_file_invalid', 'ass_identity_mismatch', 'ass_session_format_mismatch',
                     'ass_binding_changed'), _SOURCE_CONFIG),
     **dict.fromkeys(('ass_browser_setup_failed', 'ass_browser_context_closed'),
                    ('浏览器会话恢复失败', 'ASS 会话未能在浏览器中恢复，尚未确认网站登录是否有效。',

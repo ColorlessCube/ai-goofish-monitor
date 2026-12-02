@@ -1,12 +1,15 @@
 """可选真实Chrome离线投影；所有导航由本地route应答，不访问网站或使用真实凭据。"""
 import asyncio
+import json
+from dataclasses import replace
+from unittest.mock import AsyncMock
 from pathlib import Path
 
 import pytest
 from playwright.async_api import async_playwright
 
 from src.scraper import _new_ass_context, _new_task_page
-from test_ass_session_client import parsed, settings as settings
+from test_ass_session_client import NOW, minimal_bundle, module, parsed, settings as settings
 
 CHROME = next((p for p in [Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'), Path('/usr/bin/google-chrome'), Path('/usr/bin/chromium')] if p.exists()), None)
 
@@ -41,4 +44,23 @@ def test_native_restore_storage_is_origin_scoped_and_not_replayed_on_navigation(
                 await context.close()
             finally:
                 await browser.close()
+    asyncio.run(run())
+
+def test_cookie_only_omits_context_overrides_and_session_seed(settings):
+    session = module.parse_session(
+        json.dumps(minimal_bundle()), replace(settings, session_profile='cookie-only'), now=NOW)
+
+    async def run():
+        browser = AsyncMock()
+        context = await _new_ass_context(browser, session)
+        payload = browser.new_context.call_args.kwargs
+        assert set(payload) == {'storage_state'}
+        assert payload['storage_state']['origins'] == []
+        assert [c['domain'] for c in payload['storage_state']['cookies']] == ['.goofish.com', 'www.goofish.com']
+        page = await _new_task_page(context, session)
+        context.new_page.assert_awaited_once_with()
+        page.route.assert_not_called()
+        page.goto.assert_not_called()
+        page.evaluate.assert_not_called()
+
     asyncio.run(run())

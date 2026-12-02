@@ -1,4 +1,4 @@
-"""ASS 通用浏览器会话消费者；仅在受信进程内读取和投影，不缓存、不探测网站。"""
+"""ASS 会话消费者；仅在受信进程内读取和投影，不缓存、不探测网站。"""
 from __future__ import annotations
 
 import json
@@ -113,13 +113,10 @@ class _Page(BaseModel):
     headers_status: str
 
 
-class _Bundle(BaseModel):
+class _BundleIdentity(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
     format: str
     schema_version: int
-    capture_mode: str | None = None
-    pages_observed_at: str | None = None
-    page_baseline_id: str | None = None
     site_id: str
     account_id: str
     producer_id: str
@@ -131,6 +128,16 @@ class _Bundle(BaseModel):
     reason: str | None = None
     source_origins: list[str] = Field(min_length=1, max_length=5)
     cookies: list[_Cookie] = Field(max_length=500, repr=False)
+
+
+class _CookieBundle(_BundleIdentity):
+    """Separate wire shape: any page, storage, environment or header fields are forbidden."""
+
+
+class _Bundle(_BundleIdentity):
+    capture_mode: str | None = None
+    pages_observed_at: str | None = None
+    page_baseline_id: str | None = None
     pages: list[_Page] = Field(max_length=5, repr=False)
 
 
@@ -146,6 +153,7 @@ class AssSessionSettings:
     account_id: str = "main"
     allow_mixed: bool = False
     unspecified_same_site: str = "reject"
+    session_profile: str = "browser-session"
 
     @classmethod
     def from_env(cls) -> AssSessionSettings:
@@ -161,6 +169,7 @@ class AssSessionSettings:
                 secret_name=os.environ["ASS_SECRET_NAME"], site_id=os.getenv("ASS_SITE_ID", "goofish"),
                 account_id=os.getenv("ASS_ACCOUNT_ID", "main"), allow_mixed=mixed == "true",
                 unspecified_same_site=os.getenv("ASS_UNSPECIFIED_SAMESITE", "reject"),
+                session_profile=os.getenv("ASS_SESSION_PROFILE", "browser-session"),
             )
             value.validate()
             return value
@@ -175,7 +184,9 @@ class AssSessionSettings:
                 or u.path or u.query or u.fragment or any(ord(c) <= 32 for c in self.origin)
                 or not self.key_file.is_absolute() or not NAME.fullmatch(self.secret_name)
                 or not IDENTIFIER.fullmatch(self.site_id) or not IDENTIFIER.fullmatch(self.account_id)
-                or type(self.allow_mixed) is not bool or self.unspecified_same_site not in {"reject", "lax"}):
+                or type(self.allow_mixed) is not bool or self.unspecified_same_site not in {"reject", "lax"}
+                or self.session_profile not in {"browser-session", "cookie-only"}
+                or (self.session_profile == "cookie-only" and self.allow_mixed)):
             raise ValueError
         _uuid(self.tenant_id)
         _uuid(self.secret_id)
@@ -184,7 +195,7 @@ class AssSessionSettings:
 @dataclass(repr=False)
 class BrowserSession:
     """敏感包只供当前浏览器尝试使用，repr不显示负载。"""
-    _bundle: _Bundle = field(repr=False)
+    _bundle: _Bundle | _CookieBundle = field(repr=False)
     _settings: AssSessionSettings = field(repr=False)
     observed_age_seconds: int = 0
 
@@ -208,39 +219,54 @@ class BrowserSession:
                             "sameSite": same_site, "expires": c.expirationDate if c.expirationDate is not None else -1})
         if not cookies:
             raise AssCredentialsError("ass_cookie_missing")
+        if not isinstance(self._bundle, _Bundle):
+            return {"cookies": cookies, "origins": []}
         return {"cookies": cookies, "origins": [{"origin": p.origin, "localStorage": [
             {"name": k, "value": v.get_secret_value()} for k, v in p.storage.local.items()
         ]} for p in self._bundle.pages]}
 
     def context_environment(self) -> dict:
         """只返回现有消费路径所需的固定环境和安全headers，不回放任意请求。"""
+        if not isinstance(self._bundle, _Bundle):
+            return {"env": {}, "headers": {}}
         p = self._bundle.pages[0]
         return {"env": p.env, "headers": {k: v.get_secret_value() for k, v in p.headers.items()}}
 
     def session_storage(self) -> dict[str, str]:
         """返回批准主页面的sessionStorage数据，不提供可执行脚本。"""
+        if not isinstance(self._bundle, _Bundle):
+            return {}
         return {k: v.get_secret_value() for k, v in self._bundle.pages[0].storage.session.items()}
 
     @property
     def mixed(self) -> bool:
         """标记不同时间组，不把新Cookie观察当作页面或登录刷新。"""
-        return self._bundle.capture_mode == "mixed"
+        return isinstance(self._bundle, _Bundle) and self._bundle.capture_mode == "mixed"
+
+    @property
+    def cookie_only(self) -> bool:
+        return isinstance(self._bundle, _CookieBundle)
 
 
 def parse_session(raw: str, settings: AssSessionSettings, *, now: float | None = None) -> BrowserSession:
-    """验证通用schema1/2；严格拒绝旧协议、失效、错误身份和不可接受的混合数据。"""
+    """Only accept the wire format explicitly selected for the pinned ASS secret."""
     now = time.time() if now is None else now
     try:
         settings.validate()
         if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_SESSION_BYTES:
             raise ValueError
         data = _json(raw)
-        if type(data.get("schema_version")) is not int or data["schema_version"] not in (1, 2):
+        cookie_only = settings.session_profile == "cookie-only"
+        expected_format = "ass-cookie-session" if cookie_only else "ass-browser-session"
+        versions = (1,) if cookie_only else (1, 2)
+        if type(data.get("schema_version")) is not int or data["schema_version"] not in versions:
             raise ValueError
-        if data.get("format") == "ass-browser-session" and data.get("state") == "invalid":
+        if data.get("format") != expected_format:
+            raise AssCredentialsError("ass_session_format_mismatch")
+        if data.get("state") == "invalid":
             raise AssCredentialsError("ass_session_invalidated")
-        b = _Bundle.model_validate(data)
-        if (b.format != "ass-browser-session" or b.state != "captured" or b.reason is not None
+        b = (_CookieBundle if cookie_only else _Bundle).model_validate(data)
+        if (b.format != expected_format or b.state != "captured" or b.reason is not None
                 or b.ordering_mode != "snapshot_created_at" or b.site_id != settings.site_id
                 or b.account_id != settings.account_id or b.source_origins != [PRIMARY_ORIGIN]):
             raise ValueError
@@ -249,23 +275,24 @@ def parse_session(raw: str, settings: AssSessionSettings, *, now: float | None =
         created, observed = _time(b.snapshot_created_at), _time(b.observed_at)
         if observed < created or max(created, observed) > now + 60:
             raise ValueError
-        if b.schema_version == 1:
-            if any(v is not None for v in (b.capture_mode, b.pages_observed_at, b.page_baseline_id)):
-                raise ValueError
-        else:
-            if b.capture_mode not in {"complete", "mixed"}:
-                raise ValueError
-            page_time = _time(b.pages_observed_at)
-            _uuid(b.page_baseline_id)
-            if page_time > observed:
-                raise ValueError
-            if b.capture_mode == "complete" and (page_time != observed or b.page_baseline_id != b.snapshot_id):
-                raise ValueError
-            if b.capture_mode == "mixed":
-                if page_time > created or b.page_baseline_id == b.snapshot_id:
+        if isinstance(b, _Bundle):
+            if b.schema_version == 1:
+                if any(v is not None for v in (b.capture_mode, b.pages_observed_at, b.page_baseline_id)):
                     raise ValueError
-                if not settings.allow_mixed:
-                    raise AssCredentialsError("ass_mixed_requires_opt_in")
+            else:
+                if b.capture_mode not in {"complete", "mixed"}:
+                    raise ValueError
+                page_time = _time(b.pages_observed_at)
+                _uuid(b.page_baseline_id)
+                if page_time > observed:
+                    raise ValueError
+                if b.capture_mode == "complete" and (page_time != observed or b.page_baseline_id != b.snapshot_id):
+                    raise ValueError
+                if b.capture_mode == "mixed":
+                    if page_time > created or b.page_baseline_id == b.snapshot_id:
+                        raise ValueError
+                    if not settings.allow_mixed:
+                        raise AssCredentialsError("ass_mixed_requires_opt_in")
         seen = set()
         host = urlsplit(PRIMARY_ORIGIN).hostname
         for c in b.cookies:
@@ -277,31 +304,33 @@ def parse_session(raw: str, settings: AssSessionSettings, *, now: float | None =
                     or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", domain)
                     or any(not x or len(x) > 63 or x.startswith("-") or x.endswith("-") for x in domain.split("."))
                     or not (host == domain or (not c.hostOnly and host.endswith("." + domain)))
+                    or (cookie_only and domain not in {"goofish.com", host})
                     or len(value.encode("utf-8")) > 16384 or any(ord(x) < 32 or ord(x) == 127 for x in value)):
                 raise ValueError
             seen.add(identity)
-        if [p.origin for p in b.pages] != [PRIMARY_ORIGIN]:
-            raise ValueError
-        for p in b.pages:
-            if p.visibility_state not in {"visible", "hidden", "unknown"}:
+        if isinstance(b, _Bundle):
+            if [p.origin for p in b.pages] != [PRIMARY_ORIGIN]:
                 raise ValueError
-            for value in (p.page_url, p.referrer):
-                if value is None:
-                    continue
-                u = urlsplit(value)
-                if (u.scheme + "://" + u.netloc != p.origin or u.query or u.fragment
-                        or u.username is not None or u.password is not None or any(ord(x) <= 32 for x in value)):
+            for p in b.pages:
+                if p.visibility_state not in {"visible", "hidden", "unknown"}:
                     raise ValueError
-            if set(p.env) != {"navigator", "screen", "intl"} or any(not isinstance(v, dict) for v in p.env.values()):
-                raise ValueError
-            _environment(p.env)
-            for entries in (p.storage.local, p.storage.session):
-                if len(entries) > 500 or any(len(k.encode("utf-8")) > 512 or len(v.get_secret_value().encode("utf-8")) > MAX_SESSION_BYTES for k, v in entries.items()):
+                for value in (p.page_url, p.referrer):
+                    if value is None:
+                        continue
+                    u = urlsplit(value)
+                    if (u.scheme + "://" + u.netloc != p.origin or u.query or u.fragment
+                            or u.username is not None or u.password is not None or any(ord(x) <= 32 for x in value)):
+                        raise ValueError
+                if set(p.env) != {"navigator", "screen", "intl"} or any(not isinstance(v, dict) for v in p.env.values()):
                     raise ValueError
-            if p.headers_status not in {"observed", "not_observed"} or set(p.headers) - SAFE_HEADERS or (p.headers_status == "not_observed" and p.headers):
-                raise ValueError
-            if any(len(v.get_secret_value().encode("utf-8")) > 2048 or "\r" in v.get_secret_value() or "\n" in v.get_secret_value() for v in p.headers.values()):
-                raise ValueError
+                _environment(p.env)
+                for entries in (p.storage.local, p.storage.session):
+                    if len(entries) > 500 or any(len(k.encode("utf-8")) > 512 or len(v.get_secret_value().encode("utf-8")) > MAX_SESSION_BYTES for k, v in entries.items()):
+                        raise ValueError
+                if p.headers_status not in {"observed", "not_observed"} or set(p.headers) - SAFE_HEADERS or (p.headers_status == "not_observed" and p.headers):
+                    raise ValueError
+                if any(len(v.get_secret_value().encode("utf-8")) > 2048 or "\r" in v.get_secret_value() or "\n" in v.get_secret_value() for v in p.headers.values()):
+                    raise ValueError
         result = BrowserSession(b, settings, max(0, int(now - observed)))
         result.browser_state(now=now)  # 浏览器启动前检查是否能无损表达，禁止静默丢Cookie。
         return result
