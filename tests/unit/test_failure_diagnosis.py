@@ -83,6 +83,39 @@ def browser_run(scraper, settings, monkeypatch):
     return s, guard, state, page
 
 
+@pytest.mark.parametrize('response_delay_ms', [45000, 61000])
+def test_initial_search_response_waits_up_to_sixty_seconds(browser_run, monkeypatch, response_delay_ms):
+    s, guard, state, page = browser_run
+    original_expect = page.expect_response
+    timeouts = []
+
+    class LateResponse:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            raise s.PlaywrightTimeoutError('initial search response did not arrive')
+
+    def expect(predicate, *, timeout):
+        timeouts.append(timeout)
+        if response_delay_ms > timeout:
+            return LateResponse()
+        return original_expect(predicate, timeout=timeout)
+
+    monkeypatch.setattr(page, 'expect_response', expect)
+    asyncio.run(s.scrape_xianyu(task() | {'max_pages': 1}))
+    assert timeouts and set(timeouts) == {60000}
+    if response_delay_ms < 60000:
+        assert timeouts == [60000]
+        assert 'initial_json' in state.events and 'wait_selector' in state.events
+        assert guard.failures == []
+        assert guard.successes == 1
+    else:
+        assert state.events == []
+        assert guard.failures == [('browser_timeout', None)]
+        assert guard.successes == 0
+
+
 @pytest.mark.parametrize('ret,reason', [
     ('FAIL_SYS_SESSION_EXPIRED::SENSITIVE', 'site_login_required'),
     ('FAIL_SYS_USER_NOT_LOGIN::SENSITIVE', 'site_login_required'),
