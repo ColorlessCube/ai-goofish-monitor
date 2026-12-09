@@ -1,4 +1,4 @@
-"""ASS 会话消费者；仅在受信进程内读取和投影，不缓存、不探测网站。"""
+"""ASS Cookie 消费者；仅在受信进程内读取和投影，不缓存、不探测网站。"""
 from __future__ import annotations
 
 import json
@@ -160,16 +160,19 @@ class AssSessionSettings:
         """只在明确选择ASS来源时读取设置，缺失或格式错误不退回本地。"""
         try:
             mixed = os.getenv("ASS_ALLOW_MIXED", "false").lower()
-            if mixed not in {"true", "false"}:
+            profile = os.getenv("ASS_SESSION_PROFILE", "cookie")
+            # Accept the previous spelling only during rolling upgrades. Never
+            # select the legacy browser-session reader from a deployed config.
+            if mixed != "false" or profile not in {"cookie", "cookie-only"}:
                 raise ValueError
             value = cls(
                 origin=os.environ["ASS_ORIGIN"].rstrip("/"),
                 key_file=Path(os.environ["ASS_READ_KEY_FILE"]),
                 tenant_id=os.environ["ASS_TENANT_ID"], secret_id=os.environ["ASS_SECRET_ID"],
                 secret_name=os.environ["ASS_SECRET_NAME"], site_id=os.getenv("ASS_SITE_ID", "goofish"),
-                account_id=os.getenv("ASS_ACCOUNT_ID", "main"), allow_mixed=mixed == "true",
+                account_id=os.getenv("ASS_ACCOUNT_ID", "main"), allow_mixed=False,
                 unspecified_same_site=os.getenv("ASS_UNSPECIFIED_SAMESITE", "reject"),
-                session_profile=os.getenv("ASS_SESSION_PROFILE", "browser-session"),
+                session_profile="cookie",
             )
             value.validate()
             return value
@@ -185,8 +188,8 @@ class AssSessionSettings:
                 or not self.key_file.is_absolute() or not NAME.fullmatch(self.secret_name)
                 or not IDENTIFIER.fullmatch(self.site_id) or not IDENTIFIER.fullmatch(self.account_id)
                 or type(self.allow_mixed) is not bool or self.unspecified_same_site not in {"reject", "lax"}
-                or self.session_profile not in {"browser-session", "cookie-only"}
-                or (self.session_profile == "cookie-only" and self.allow_mixed)):
+                or self.session_profile not in {"browser-session", "cookie"}
+                or (self.session_profile == "cookie" and self.allow_mixed)):
             raise ValueError
         _uuid(self.tenant_id)
         _uuid(self.secret_id)
@@ -256,7 +259,7 @@ def parse_session(raw: str, settings: AssSessionSettings, *, now: float | None =
         if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_SESSION_BYTES:
             raise ValueError
         data = _json(raw)
-        cookie_only = settings.session_profile == "cookie-only"
+        cookie_only = settings.session_profile == "cookie"
         expected_format = "ass-cookie-session" if cookie_only else "ass-browser-session"
         versions = (1,) if cookie_only else (1, 2)
         if type(data.get("schema_version")) is not int or data["schema_version"] not in versions:

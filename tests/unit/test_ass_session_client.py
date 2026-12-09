@@ -59,7 +59,7 @@ def minimal_bundle():
 
 def test_cookie_only_projection_and_no_implicit_downgrade(settings):
     data = minimal_bundle()
-    opt_in = replace(settings, session_profile='cookie-only')
+    opt_in = replace(settings, session_profile='cookie')
     with pytest.raises(module.AssCredentialsError, match='ass_session_format_mismatch'):
         module.parse_session(json.dumps(data), settings, now=NOW)
     with pytest.raises(module.AssCredentialsError, match='ass_session_format_mismatch'):
@@ -78,7 +78,7 @@ def test_cookie_only_rejects_even_empty_extra_fields(settings, field):
     data = minimal_bundle()
     data[field] = []
     with pytest.raises(module.AssCredentialsError, match='ass_session_invalid'):
-        module.parse_session(json.dumps(data), replace(settings, session_profile='cookie-only'), now=NOW)
+        module.parse_session(json.dumps(data), replace(settings, session_profile='cookie'), now=NOW)
 
 
 @pytest.mark.parametrize('case', ['foreign_cookie', 'public_suffix', 'partitioned', 'store', 'duplicate', 'cookie_control', 'expiry', 'source', 'account'])
@@ -86,11 +86,11 @@ def test_cookie_only_preserves_cookie_and_identity_guards(settings, case):
     data = minimal_bundle()
     mutate(data, case)
     with pytest.raises(module.AssCredentialsError, match='ass_session_invalid'):
-        module.parse_session(json.dumps(data), replace(settings, session_profile='cookie-only'), now=NOW)
+        module.parse_session(json.dumps(data), replace(settings, session_profile='cookie'), now=NOW)
 
 
 def test_cookie_only_rejects_invalidated_or_empty_bundle(settings):
-    opt_in = replace(settings, session_profile='cookie-only')
+    opt_in = replace(settings, session_profile='cookie')
     data = minimal_bundle()
     with pytest.raises(module.AssCredentialsError, match='ass_session_invalidated'):
         module.parse_session(json.dumps(dict(data, state='invalid')), opt_in, now=NOW)
@@ -101,7 +101,7 @@ def test_cookie_only_rejects_invalidated_or_empty_bundle(settings):
 
 
 def test_cookie_only_reads_only_the_existing_bound_secret(settings, monkeypatch):
-    opt_in = replace(settings, session_profile='cookie-only')
+    opt_in = replace(settings, session_profile='cookie')
     queue = responses(opt_in)
     queue[2]['value'] = json.dumps(minimal_bundle())
     paths = []
@@ -277,7 +277,19 @@ def test_environment_is_lazy_and_requires_complete_pins(settings, monkeypatch):
     keys = {'ASS_ORIGIN': settings.origin, 'ASS_READ_KEY_FILE': str(settings.key_file), 'ASS_TENANT_ID': TENANT,
             'ASS_SECRET_ID': SECRET, 'ASS_SECRET_NAME': settings.secret_name}
     for k, v in keys.items(): monkeypatch.setenv(k, v)
-    assert module.AssSessionSettings.from_env() == settings
+    monkeypatch.delenv('ASS_SESSION_PROFILE', raising=False)
+    monkeypatch.setenv('ASS_ALLOW_MIXED', 'false')
+    assert module.AssSessionSettings.from_env() == replace(settings, session_profile='cookie')
+    for name in ('cookie', 'cookie-only'):
+        monkeypatch.setenv('ASS_SESSION_PROFILE', name)
+        assert module.AssSessionSettings.from_env() == replace(settings, session_profile='cookie')
+    monkeypatch.setenv('ASS_SESSION_PROFILE', 'browser-session')
+    with pytest.raises(module.AssCredentialsError, match='ass_configuration_invalid'):
+        module.AssSessionSettings.from_env()
+    monkeypatch.setenv('ASS_SESSION_PROFILE', 'cookie')
+    monkeypatch.setenv('ASS_ALLOW_MIXED', 'true')
+    with pytest.raises(module.AssCredentialsError, match='ass_configuration_invalid'):
+        module.AssSessionSettings.from_env()
     monkeypatch.setenv('ASS_ALLOW_MIXED', 'yes')
     with pytest.raises(module.AssCredentialsError, match='ass_configuration_invalid'): module.AssSessionSettings.from_env()
     monkeypatch.setenv('ASS_ALLOW_MIXED', 'false')
