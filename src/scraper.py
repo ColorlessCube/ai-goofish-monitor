@@ -818,7 +818,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 # 先监听搜索接口响应，再执行导航，避免错过首次请求
                 failure_phase = "初始搜索响应"
                 async with page.expect_response(
-                    is_search_results_response, timeout=30000
+                    is_search_results_response, timeout=60000
                 ) as initial_response_info:
                     await page.goto(
                         search_url, wait_until="domcontentloaded", timeout=60000
