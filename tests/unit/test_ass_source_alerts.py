@@ -12,7 +12,7 @@ from test_ass_account_flow import scraper as scraper, task
     ('ass_access_denied', 'ASS 读取授权异常', '读取权限'),
     ('ass_authentication_rejected', 'ASS 读取授权异常', '读取权限'),
     ('ass_unavailable', 'ASS 连接异常', '连接'),
-    ('ass_session_invalid', 'ASS 会话不可用', '完整会话同步'),
+    ('ass_session_invalid', 'ASS Cookie 不可用', '同步 Cookie'),
 ])
 def test_source_notice_does_not_claim_website_pause(scraper, reason, title, advice):
     s, _ = scraper
@@ -65,7 +65,7 @@ def test_cli_pause_notice_is_safe_without_reading_source(scraper, monkeypatch):
     assert asyncio.run(s.scrape_xianyu(task())) == 0
     assert sent[0][0]['notification_type'] == 'task_failure'
     assert '阶段: 暂停检查' in sent[0][1]
-    assert '完整会话同步' in sent[0][1]
+    assert '同步 Cookie' in sent[0][1]
 
 
 def test_parent_pause_notice_uses_safe_actionable_wording(monkeypatch, tmp_path, capsys):

@@ -48,7 +48,7 @@ def test_native_restore_storage_is_origin_scoped_and_not_replayed_on_navigation(
 
 def test_cookie_only_omits_context_overrides_and_session_seed(settings):
     session = module.parse_session(
-        json.dumps(minimal_bundle()), replace(settings, session_profile='cookie-only'), now=NOW)
+        json.dumps(minimal_bundle()), replace(settings, session_profile='cookie'), now=NOW)
 
     async def run():
         browser = AsyncMock()

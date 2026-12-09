@@ -5,11 +5,11 @@ from src.services.account_strategy_service import uses_ass_account
 WEBSITE_FAULTS = {
     'site_login_required': (
         '闲鱼登录失效', '网站要求重新登录。',
-        '先在真实浏览器确认闲鱼已登录，再用 ASS 插件执行完整会话同步。',
+        '先在真实浏览器确认闲鱼已登录，再用 ASS 插件同步 Cookie。',
     ),
     'site_risk_control': (
         '闲鱼需要验证', '网站触发验证或风控，不等于 Cookie 过期。',
-        '先停止重试，在真实浏览器完成验证并确认登录；会话更新后用 ASS 插件执行完整会话同步。',
+        '先停止重试，在真实浏览器完成验证并确认登录；然后用 ASS 插件同步 Cookie。',
     ),
     'browser_timeout': (
         '闲鱼操作超时', '页面或响应超时，不能确定登录失效。',
@@ -21,14 +21,14 @@ WEBSITE_FAULTS = {
     ),
 }
 
-_SOURCE_AUTH = ('ASS 读取授权异常', 'ASS 拒绝提供会话，不代表闲鱼 Cookie 过期。',
+_SOURCE_AUTH = ('ASS 读取授权异常', 'ASS 拒绝提供 Cookie，不代表闲鱼 Cookie 过期。',
                 '检查 Goofish 消费者 Key 的有效期、绑定和读取权限。')
-_SOURCE_NETWORK = ('ASS 连接异常', '本次无法从 ASS 读取会话，尚未验证闲鱼登录状态。',
+_SOURCE_NETWORK = ('ASS 连接异常', '本次无法从 ASS 读取 Cookie，尚未验证闲鱼登录状态。',
                    '检查 Goofish 到 ASS 的连接与服务状态，不要反复同步 Cookie。')
-_SOURCE_SESSION = ('ASS 会话不可用', 'ASS 中的会话缺失、不完整或格式不兼容，不能据此判断网站登录失效。',
-                   '确认插件选中了正确账号；在闲鱼确认登录后执行完整会话同步，并核对消费端绑定。')
+_SOURCE_SESSION = ('ASS Cookie 不可用', 'ASS 中的 Cookie 缺失、不完整或格式不兼容，不能据此判断网站登录失效。',
+                   '确认插件选中了正确账号；在闲鱼确认登录后用 ASS 插件同步 Cookie，并核对消费端绑定。')
 _SOURCE_CONFIG = ('ASS 配置异常', '消费端配置、Key 文件或身份绑定校验未通过。',
-                  '检查 Goofish 的 ASS 配置、Key 文件权限与会话绑定；不要仅更换 Cookie。')
+                  '检查 Goofish 的 ASS 配置、Key 文件权限与Cookie 绑定；不要仅更换 Cookie。')
 SOURCE_FAULTS = {
     **dict.fromkeys(('ass_authentication_rejected', 'ass_access_denied'), _SOURCE_AUTH),
     **dict.fromkeys(('ass_unavailable', 'ass_rate_limited'), _SOURCE_NETWORK),
@@ -38,9 +38,9 @@ SOURCE_FAULTS = {
     **dict.fromkeys(('ass_configuration_invalid', 'ass_key_file_invalid', 'ass_identity_mismatch', 'ass_session_format_mismatch',
                     'ass_binding_changed'), _SOURCE_CONFIG),
     **dict.fromkeys(('ass_browser_setup_failed', 'ass_browser_context_closed'),
-                   ('浏览器会话恢复失败', 'ASS 会话未能在浏览器中恢复，尚未确认网站登录是否有效。',
-                    '检查浏览器运行环境及会话格式；不要反复同步或自动解除暂停。')),
-    'ass_source_failed': ('ASS 来源异常', '会话来源处理失败，原因尚未确认。',
+                   ('浏览器 Cookie 初始化失败', 'ASS Cookie 未能载入浏览器，尚未确认网站登录是否有效。',
+                    '检查浏览器运行环境及Cookie 格式；不要反复同步或自动解除暂停。')),
+    'ass_source_failed': ('ASS 来源异常', 'Cookie 来源处理失败，原因尚未确认。',
                           '检查 ASS 来源状态和消费端配置，不要把它直接当作 Cookie 过期。'),
 }
 
@@ -57,7 +57,7 @@ def build_task_failure_notice(task_config: dict, reason: str, *, phase: str,
                              WEBSITE_FAULTS.get(reason, WEBSITE_FAULTS['browser_operation_failed']))
     ass_mode = uses_ass_account(task_config)
     if not ass_mode:
-        action = action.replace('用 ASS 插件执行完整会话同步', '更新所选登录状态文件')
+        action = action.replace('用 ASS 插件同步 Cookie', '更新所选登录状态文件')
     task_name = task_config.get('task_name', '未命名任务')
     body = f'{summary}\n任务: {task_name}\n阶段: {phase}\n'
     if source_fault:

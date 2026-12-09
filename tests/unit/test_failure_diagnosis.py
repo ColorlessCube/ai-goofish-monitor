@@ -156,7 +156,7 @@ def test_unexplained_timeout_is_not_cookie_expiry(browser_run, broken_diagnostic
 
 
 @pytest.mark.parametrize('reason,title,advice', [
-    ('site_login_required', '闲鱼登录失效', '完整会话同步'),
+    ('site_login_required', '闲鱼登录失效', '同步 Cookie'),
     ('site_risk_control', '闲鱼需要验证', '完成验证'),
     ('browser_timeout', '闲鱼操作超时', '不能确定登录失效'),
     ('SENSITIVE_COOKIE https://example.invalid/?token=SECRET', '闲鱼任务失败', '原因未确定'),
