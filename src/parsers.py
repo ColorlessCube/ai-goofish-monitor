@@ -32,7 +32,7 @@ async def _parse_search_results_json(json_data: dict, source: str) -> list:
             seller = await safe_get(main_data, "userNickName", default="匿名卖家")
             raw_link = await safe_get(item, "data", "item", "main", "targetUrl", default="")
             image_url = await safe_get(main_data, "picUrl", default="")
-            pub_time_ts = click_params.get("publishTime", "")
+            pub_time_ts = str(click_params.get("publishTime", ""))
             item_id = await safe_get(main_data, "itemId", default="未知ID")
             original_price = await safe_get(main_data, "oriPrice", default="暂无")
             wants_count = await safe_get(click_params, "wantNum", default='NaN')
