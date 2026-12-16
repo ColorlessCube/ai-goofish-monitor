@@ -23,7 +23,7 @@ def browser_run(scraper, settings, monkeypatch):
             state.events.append('initial_json')
             if state.json_error:
                 raise ValueError('SENSITIVE_CHALLENGE_BODY')
-            return {'ret': state.ret, 'data': {}}
+            return {'ret': state.ret, 'data': {'resultList': []}}
 
     class Expected:
         async def __aenter__(self):
@@ -39,8 +39,11 @@ def browser_run(scraper, settings, monkeypatch):
         def first(self): return self
         async def is_visible(self):
             if state.diagnostics_broken: raise RuntimeError('SENSITIVE_DIAGNOSTIC')
-            return bool(state.overlay and state.overlay in self.selector)
-        async def wait_for(self, **kwargs): raise s.PlaywrightTimeoutError('SENSITIVE_OVERLAY')
+            return self.selector == ':text-is("1天内"):visible' or bool(state.overlay and state.overlay in self.selector)
+        async def wait_for(self, **kwargs):
+            if self.selector.startswith(':text-is("1天内")'):
+                return
+            raise s.PlaywrightTimeoutError('SENSITIVE_OVERLAY')
 
     class Page:
         url = 'https://www.goofish.com/search?q=fixture'

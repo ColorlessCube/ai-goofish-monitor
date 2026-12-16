@@ -5,7 +5,7 @@ import random
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from playwright.async_api import (
     Response,
@@ -52,11 +52,14 @@ from src.services.account_strategy_service import resolve_account_runtime_plan, 
 from src.infrastructure.credentials.ass_session_client import (
     AssCredentialsError, AssSessionClient, AssSessionSettings, BrowserSession, PRIMARY_ORIGIN,
 )
-from src.infrastructure.persistence.storage_names import build_result_filename
+from src.services.browser_display import BrowserDisplayError, browser_display
+from src.services.initial_search import InitialSearch
+from src.services.publish_window import SearchResultError, choose_publish_option, filter_last_day
 from src.services.item_analysis_dispatcher import (
     ItemAnalysisDispatcher,
     ItemAnalysisJob,
 )
+from src.services.price_filter import is_price_response
 from src.services.price_history_service import (
     build_market_reference,
     load_price_snapshots,
@@ -74,6 +77,10 @@ class RiskControlError(Exception):
     pass
 
 
+class BrowserRejectedError(RiskControlError):
+    """The site explicitly refused the current browser, independently of login."""
+
+
 class LoginRequiredError(Exception):
     """Raised when Goofish redirects to the passport/mini_login flow."""
 
@@ -85,8 +92,8 @@ EDGE_DOCKER_WARNING_PRINTED = False
 def _is_login_url(url: str) -> bool:
     if not url:
         return False
-    lowered = url.lower()
-    return "passport.goofish.com" in lowered or "mini_login" in lowered
+    parts = urlsplit(url)
+    return parts.hostname == "passport.goofish.com" or "mini_login" in parts.path.lower()
 
 
 def _resolve_browser_channel() -> str:
@@ -146,10 +153,10 @@ async def _notify_task_failure(
     task_config: dict, reason: str, *, cookie_path: Optional[str], phase: str = "任务执行"
 ) -> None:
     task_name = task_config.get("task_name", "未命名任务")
-    keyword = task_config.get("keyword", "")
     formatted_reason = _format_failure_reason(reason)
     if uses_ass_account(task_config) and formatted_reason not in {
-        "site_login_required", "site_risk_control", "browser_timeout",
+        "site_login_required", "site_risk_control", "site_browser_rejected",
+        "browser_display_unavailable", "site_search_invalid", "browser_timeout",
         "未找到可用的代理地址，无法继续执行任务。",
     }:
         formatted_reason = "browser_operation_failed"
@@ -446,29 +453,80 @@ def _check_ass_site_response(data: dict) -> None:
         raise LoginRequiredError("site_login_required")
 
 
-async def _check_site_access(page) -> None:
-    """Read only fixed visibility signals; never export page text/URLs/storage."""
-    if _is_login_url(page.url):
-        raise LoginRequiredError("site_login_required")
+def _validate_search_data(payload) -> None:
+    if not isinstance(payload, dict):
+        raise SearchResultError("site_search_invalid")
+    ret = payload.get("ret", [])
+    if isinstance(ret, str):
+        ret = [ret]
+    if not isinstance(ret, list):
+        raise SearchResultError("site_search_invalid")
+    _check_ass_site_response(payload)
+    if any(not isinstance(code, str) or code.split("::", 1)[0] != "SUCCESS" for code in ret):
+        raise SearchResultError("site_search_invalid")
+    data = payload.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("resultList"), list):
+        raise SearchResultError("site_search_invalid")
 
+
+async def _read_search_response(response, *, filtered=False):
+    if not response or not response.ok:
+        if filtered:
+            raise PlaywrightTimeoutError("configured-filter-unconfirmed")
+        raise SearchResultError("site_search_invalid")
+    try:
+        payload = await response.json()
+    except ValueError:
+        raise SearchResultError("site_search_invalid") from None
+    _validate_search_data(payload)
+    return payload
+
+
+# Require both pieces of the refusal page. A product title about browsers is not enough.
+_BROWSER_DENIED = 'body:has(:text-is("非法访问"):visible) :text("请使用正常浏览器访问闲鱼"):visible'
+_ACCESS_SIGNALS = (
+    (_BROWSER_DENIED, BrowserRejectedError, "site_browser_rejected"),
+    ("div.baxia-dialog-mask:visible, div.J_MIDDLEWARE_FRAME_WIDGET:visible",
+     RiskControlError, "site_risk_control"),
+    ('iframe[src*="mini_login"]:visible, iframe[src*="passport.goofish.com"]:visible, '
+     '#alibaba-login-iframe:visible, [class*="loginDialog"]:visible, '
+     '[class*="login-dialog"]:visible, [class*="loginModal"]:visible',
+     LoginRequiredError, "site_login_required"),
+)
+
+
+async def _check_site_access(page, *, timeout: float = 2, homepage: bool = False) -> None:
+    """Only fixed visible signals. The public home page may offer an optional login."""
     async def visible_block():
-        for selector, error in (
-            ("div.baxia-dialog-mask:visible, div.J_MIDDLEWARE_FRAME_WIDGET:visible", RiskControlError),
-            ('iframe[src*="mini_login"]:visible, iframe[src*="passport.goofish.com"]:visible, '
-             '#alibaba-login-iframe:visible, [class*="loginDialog"]:visible, '
-             '[class*="login-dialog"]:visible, [class*="loginModal"]:visible', LoginRequiredError),
-        ):
-            if await page.locator(selector).first.is_visible():
-                return error
+        if _is_login_url(page.url):
+            return LoginRequiredError, "site_login_required"
+        for selector, error, reason in _ACCESS_SIGNALS:
+            if homepage and error is LoginRequiredError:
+                continue
+            try:
+                if await page.locator(selector).first.is_visible():
+                    return error, reason
+            except Exception:
+                continue
         return None
 
     try:
-        error = await asyncio.wait_for(visible_block(), timeout=2)
+        found = await asyncio.wait_for(visible_block(), timeout=min(2, timeout))
     except Exception:
-        # A failed diagnostic is not evidence of expired login.
         return
-    if error is not None:
-        raise error("site_risk_control" if error is RiskControlError else "site_login_required")
+    if found is not None:
+        error, reason = found
+        raise error(reason)
+
+
+async def _wait_for_site_block(page, timeout_ms: int) -> None:
+    """Catch a refusal rendered after DOMContentLoaded, while the search is pending."""
+    selector = ", ".join(signal[0] for signal in _ACCESS_SIGNALS)
+    try:
+        await page.locator(selector).first.wait_for(state="visible", timeout=timeout_ms)
+    except Exception:
+        return
+    await _check_site_access(page)
 
 
 async def scrape_user_profile(context, user_id: str, *, ass_session: Optional[BrowserSession] = None) -> dict:
@@ -603,12 +661,11 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
     history_run_id = datetime.now().strftime("%Y%m%d%H%M%S")
     history_seen_item_ids: set[str] = set()
     historical_snapshots = load_price_snapshots(keyword)
-    result_filename = build_result_filename(keyword)
     processed_links = load_processed_link_keys(keyword)
     if processed_links:
-        print(f"LOG: 发现已存在结果集 {result_filename}，已加载 {len(processed_links)} 个历史商品用于去重。")
+        print(f"LOG: 已加载 {len(processed_links)} 个历史商品用于去重。")
     else:
-        print(f"LOG: 结果集 {result_filename} 当前为空，将写入新记录。")
+        print("LOG: 结果集当前为空，将写入新记录。")
 
     rotation_settings = _get_rotation_settings(task_config)
     account_items = [] if ass_mode else load_state_files(rotation_settings["account_state_dir"])
@@ -694,7 +751,10 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 print(f"警告：读取登录状态文件失败，将直接按路径使用: {e}")
 
         failure_phase = "浏览器启动"
-        async with async_playwright() as p:
+        async with (
+            browser_display(headless=RUN_HEADLESS, docker=RUNNING_IN_DOCKER) as display,
+            async_playwright() as p,
+        ):
             # 反检测启动参数
             launch_args = [
                 "--disable-blink-features=AutomationControlled",
@@ -705,12 +765,8 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 "--disable-features=IsolateOrigins,site-per-process",
             ]
 
-            if ass_mode:
-                # 页面存储含凭据，ASS路径保留浏览器同源/站点隔离，不沿用旧弱化开关。
-                launch_args = [arg for arg in launch_args if arg not in {
-                    "--disable-web-security", "--disable-features=IsolateOrigins,site-per-process"
-                }]
-            launch_kwargs = {"headless": RUN_HEADLESS, "args": launch_args}
+            # ASS 使用标准 Chromium 默认参数，保留同源策略和站点隔离。
+            launch_kwargs = {"headless": RUN_HEADLESS, "args": [] if ass_mode else launch_args, **display}
             if proxy_server:
                 launch_kwargs["proxy"] = {"server": proxy_server}
 
@@ -809,41 +865,25 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 await page.evaluate("window.scrollBy(0, Math.random() * 500 + 200)")
                 await random_sleep(1, 2)
 
+                await _check_site_access(page, homepage=True)
                 log_time("步骤 1 - 导航到搜索结果页...")
                 # 使用 'q' 参数构建正确的搜索URL，并进行URL编码
                 params = {"q": keyword}
                 search_url = f"https://www.goofish.com/search?{urlencode(params)}"
-                log_time(f"目标URL: {search_url}")
-
-                # 先监听搜索接口响应，再执行导航，避免错过首次请求
-                failure_phase = "初始搜索响应"
-                async with page.expect_response(
-                    is_search_results_response, timeout=60000
-                ) as initial_response_info:
-                    await page.goto(
-                        search_url, wait_until="domcontentloaded", timeout=60000
+                search = InitialSearch()
+                try:
+                    initial_response = await search.fetch(
+                        page, search_url, _check_site_access, _wait_for_site_block
                     )
-                if _is_login_url(page.url):
-                    raise LoginRequiredError(
-                        f"Login required: redirected to {page.url} (cookies/state likely expired)"
-                    )
-
-                # 捕获初始搜索的API数据
-                initial_response = await initial_response_info.value
+                finally:
+                    failure_phase = search.phase
                 # Classify visible challenges even when the API returned HTML.
                 await _check_site_access(page)
-                _check_ass_site_response(await initial_response.json())
+                search_data = await _read_search_response(initial_response)
 
                 # 等待页面加载出关键筛选元素，以确认已成功进入搜索结果页
                 failure_phase = "搜索页面就绪"
-                try:
-                    await page.wait_for_selector("text=新发布", timeout=15000)
-                except PlaywrightTimeoutError as e:
-                    if _is_login_url(page.url):
-                        raise LoginRequiredError(
-                            f"Login required: redirected to {page.url} (cookies/state likely expired)"
-                        ) from e
-                    raise
+                await page.wait_for_selector("text=新发布", timeout=15000)
 
                 # 模拟真实用户行为：页面加载后的初始停留和浏览
                 log_time("[反爬] 模拟用户查看页面...")
@@ -863,9 +903,9 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                     print("建议：")
                     print("1. 停止脚本一段时间再试。")
                     print(
-                        "2. (推荐) 在 .env 文件中设置 RUN_HEADLESS=false，以非无头模式运行，这有助于绕过检测。"
+                        "2. 请在正常浏览器中检查网站提示并完成所需验证。"
                     )
-                    print(f"任务 '{keyword}' 将在此处中止。")
+                    print("任务将在此处中止。")
                     print(
                         "==================================================================="
                     )
@@ -888,7 +928,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                     print("1. 停止脚本一段时间再试。")
                     print("2. (推荐) 更新登录状态文件，确保登录状态有效。")
                     print("3. 降低任务执行频率，避免被识别为机器人。")
-                    print(f"任务 '{keyword}' 将在此处中止。")
+                    print("任务将在此处中止。")
                     print(
                         "==================================================================="
                     )
@@ -904,23 +944,28 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 except PlaywrightTimeoutError:
                     print("LOG: 未检测到广告弹窗。")
 
-                final_response = None
+                local_day_filter = False
                 log_time("步骤 2 - 应用筛选条件...")
                 if new_publish_option:
                     failure_phase = "筛选：新发布"
                     try:
                         await page.click("text=新发布")
-                        await random_sleep(1, 2)  # 原来是 (1.5, 2.5)
+                        await random_sleep(1, 2)
+                        option = await choose_publish_option(page, new_publish_option)
+                        local_day_filter = option != new_publish_option
+                        if local_day_filter:
+                            log_time("网页无 1 天选项，使用 3 天候选并逐页严格筛选近 24 小时。")
                         async with page.expect_response(
                             is_search_results_response, timeout=20000
                         ) as response_info:
-                            await page.click(f"text={new_publish_option}")
+                            if new_publish_option == "1天内":
+                                await page.click(f'text="{option}"')
+                            else:
+                                await page.click(f"text={new_publish_option}")
                             # --- 修改: 增加排序后的等待时间 ---
                             await random_sleep(2, 4)  # 原来是 (3, 5)
-                        final_response = await response_info.value
-                        if not final_response or not final_response.ok:
-                            raise PlaywrightTimeoutError("configured-filter-unconfirmed")
-                    except (AssCredentialsError, LoginRequiredError, RiskControlError):
+                        search_data = await _read_search_response(await response_info.value, filtered=True)
+                    except (AssCredentialsError, LoginRequiredError, RiskControlError, SearchResultError):
                         raise
                     except PlaywrightTimeoutError:
                         await _check_site_access(page)
@@ -937,7 +982,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                         await page.click("text=个人闲置")
                         # --- 修改: 将固定等待改为随机等待，并加长 ---
                         await random_sleep(2, 4)  # 原来是 asyncio.sleep(5)
-                    final_response = await response_info.value
+                    search_data = await _read_search_response(await response_info.value, filtered=True)
 
                 if free_shipping:
                     failure_phase = "筛选：包邮"
@@ -947,10 +992,8 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                         ) as response_info:
                             await page.click("text=包邮")
                             await random_sleep(2, 4)
-                        final_response = await response_info.value
-                        if not final_response or not final_response.ok:
-                            raise PlaywrightTimeoutError("configured-filter-unconfirmed")
-                    except (AssCredentialsError, LoginRequiredError, RiskControlError):
+                        search_data = await _read_search_response(await response_info.value, filtered=True)
+                    except (AssCredentialsError, LoginRequiredError, RiskControlError, SearchResultError):
                         raise
                     except PlaywrightTimeoutError:
                         await _check_site_access(page)
@@ -1046,14 +1089,12 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                                 ) as response_info:
                                     await search_btn.click()
                                     await random_sleep(2, 3)
-                                final_response = await response_info.value
-                                if not final_response or not final_response.ok:
-                                    raise PlaywrightTimeoutError("configured-filter-unconfirmed")
+                                search_data = await _read_search_response(await response_info.value, filtered=True)
                             else:
                                 raise PlaywrightTimeoutError("region-submit-not-found")
                         else:
                             raise PlaywrightTimeoutError("region-trigger-not-found")
-                    except (AssCredentialsError, LoginRequiredError, RiskControlError):
+                    except (AssCredentialsError, LoginRequiredError, RiskControlError, SearchResultError):
                         raise
                     except PlaywrightTimeoutError:
                         await _check_site_access(page)
@@ -1083,23 +1124,19 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                             # --- 修改: 将固定等待改为随机等待 ---
                             await random_sleep(1, 2.5)  # 原来是 asyncio.sleep(5)
 
+                        # The lower-bound request may finish after Tab. Only accept the intended range.
                         async with page.expect_response(
-                            is_search_results_response, timeout=20000
+                            lambda r: is_price_response(r, min_price, max_price), timeout=20000
                         ) as response_info:
                             await page.keyboard.press("Tab")
                             # --- 修改: 增加确认价格后的等待时间 ---
                             await random_sleep(2, 4)  # 原来是 asyncio.sleep(5)
-                        final_response = await response_info.value
+                        search_data = await _read_search_response(await response_info.value, filtered=True)
                     else:
-                        print("LOG: 警告 - 未找到价格输入容器。")
+                        raise PlaywrightTimeoutError("price-filter-unavailable")
 
                 log_time("所有筛选已完成，开始处理商品列表...")
 
-                current_response = (
-                    final_response
-                    if final_response and final_response.ok
-                    else initial_response
-                )
                 for page_num in range(1, max_pages + 1):
                     failure_phase = "商品列表"
                     if stop_scraping:
@@ -1113,15 +1150,16 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                         )
                         if not page_advance_result.advanced:
                             break
-                        current_response = page_advance_result.response
+                        search_data = await _read_search_response(page_advance_result.response)
 
-                    if not (current_response and current_response.ok):
-                        log_time(f"第 {page_num} 页响应无效，跳过。")
-                        continue
-
-                    search_data = await current_response.json()
-                    if ass_mode:
-                        _check_ass_site_response(search_data)
+                    if local_day_filter:
+                        failure_phase = "筛选：近 24 小时"
+                        if not search_data["data"]["resultList"]:
+                            break
+                        search_data = filter_last_day(search_data)
+                        if not search_data["data"]["resultList"]:
+                            # Results are not ordered by time. A later page may still qualify.
+                            continue
                     basic_items = await _parse_search_results_json(search_data, f"第 {page_num} 页")
                     if not basic_items:
                         break
@@ -1332,9 +1370,9 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                         )
                         await random_sleep(10, 15)
 
-            except PlaywrightTimeoutError as e:
+            except PlaywrightTimeoutError:
                 await _check_site_access(page)
-                print(f"\n操作超时错误: 页面元素或网络响应未在规定时间内出现。\n{_public_error(e, ass_mode)}")
+                print("\n操作超时错误: 页面元素或网络响应未在规定时间内出现。")
                 raise
             except asyncio.CancelledError:
                 log_time("收到取消信号，正在终止当前爬虫任务...")
@@ -1345,6 +1383,10 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                         raise AssCredentialsError("ass_browser_context_closed") from None
                     log_time("浏览器已关闭，忽略后续异常（可能是任务被停止）。")
                     return processed_item_count
+                if failure_phase.startswith("初始搜索"):
+                    if isinstance(e, (LoginRequiredError, RiskControlError, SearchResultError)):
+                        raise
+                    raise RuntimeError("browser_operation_failed") from None
                 if "passport.goofish.com" in str(e):
                     raise LoginRequiredError(
                         f"Login required: redirected to passport flow ({e})"
@@ -1452,6 +1494,18 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
             await _notify_source_failure(task_config, str(e), phase=failure_phase)
             cleanup_task_images(task_config.get("task_name", "default"))
             return ScrapeResult(processed_item_count, status="source_unavailable", reason=str(e))
+        except SearchResultError:
+            last_error = "site_search_invalid"
+            print(f"无法确认商品列表或发布时间，阶段={failure_phase}。")
+            break
+        except BrowserDisplayError:
+            last_error = "browser_display_unavailable"
+            print("有界面模式的显示服务不可用，已停止本轮任务。")
+            break
+        except BrowserRejectedError:
+            last_error = "site_browser_rejected"
+            print(f"闲鱼明确拒绝当前浏览器，阶段={failure_phase}，停止本轮任务。")
+            break
         except LoginRequiredError as e:
             last_error = "site_login_required" if ass_mode else str(e)
             print(f"检测到登录失效/重定向: {last_error}")
