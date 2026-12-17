@@ -13,3 +13,4 @@ httpx[socks]
 Pillow
 pyzbar
 qrcode
+PyJWT[crypto]>=2.10.1,<3

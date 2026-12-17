@@ -50,6 +50,7 @@ from src.failure_guard import FailureGuard
 from src.services.task_failure_notices import build_task_failure_notice, safe_source_reason
 from src.services.source_notice_throttle import reserve_source_notice
 from src.services.scrape_result import ScrapeResult
+from src.services import chatgpt_policy, pending_analysis
 from src.services.account_strategy_service import resolve_account_runtime_plan, uses_ass_account
 from src.infrastructure.credentials.ass_session_client import (
     AssCredentialsError, AssSessionClient, AssSessionSettings, BrowserSession, PRIMARY_ORIGIN,
@@ -670,7 +671,24 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
         new_publish_option = ""
     region_filter = (task_config.get("region") or "").strip()
 
-    processed_links = set()
+    analysis_pending = 0
+    using_plan = decision_mode == "ai" and chatgpt_policy.enabled()
+    target = ("api", "", "")
+
+    async def ai_failure(reason):
+        log_time(f"[AI分析] {reason}，未计入网站失败保护。")
+        try:
+            if await asyncio.to_thread(chatgpt_policy.notify_due):
+                product = {"商品标题": "闲鱼监控 AI 分析未完成", "商品链接": "#",
+                           "当前售价": "N/A", "notification_type": "task_failure"}
+                await send_ntfy_notification(
+                    product, "请检查模型授权、用量和可用性。失败记录可在恢复后补分析。"
+                )
+        except Exception:
+            log_time("[AI分析] 告警发送状态未知。")
+        cleanup_task_images(task_config.get("task_name", "default"))
+        return ScrapeResult(processed_item_count, status="failed", reason=reason)
+
     history_run_id = datetime.now().strftime("%Y%m%d%H%M%S")
     history_seen_item_ids: set[str] = set()
     history_started = monotonic()
@@ -750,7 +768,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
     async def _run_scrape_attempt(
         state_file: Optional[str], proxy_server: Optional[str], startup: BrowserStartup,
     ) -> int:
-        nonlocal failure_phase, processed_item_count, history_loaded
+        nonlocal failure_phase, processed_item_count, history_loaded, analysis_pending
         stop_scraping = False
         failure_phase = "浏览器启动"
         runtime = BrowserRuntime(_resolve_browser_channel(), RUN_HEADLESS, RUNNING_IN_DOCKER)
@@ -839,15 +857,20 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
             seller_profile_cache = SellerProfileCache(
                 ttl_seconds=_get_seller_profile_cache_ttl(task_config)
             )
+            async def analyze_item(record, images, prompt):
+                return await get_ai_analysis(record, images, prompt, require_chatgpt=using_plan,
+                                             expected_target=target)
+
             analysis_dispatcher = ItemAnalysisDispatcher(
-                concurrency=_get_ai_analysis_concurrency(task_config),
-                skip_ai_analysis=SKIP_AI_ANALYSIS,
+                initial_target=target,
+                concurrency=1 if using_plan else _get_ai_analysis_concurrency(task_config),
+                skip_ai_analysis=SKIP_AI_ANALYSIS and not using_plan,
                 seller_loader=lambda user_id: seller_profile_cache.get_or_load(
                     str(user_id),
                     lambda seller_key: scrape_user_profile(context, seller_key, ass_session=ass_session),
                 ),
                 image_downloader=download_all_images,
-                ai_analyzer=get_ai_analysis,
+                ai_analyzer=analyze_item,
                 notifier=send_ntfy_notification,
                 saver=save_to_jsonl,
             )
@@ -1355,6 +1378,9 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
 
                                 analysis_dispatcher.submit(
                                     ItemAnalysisJob(
+                                        task_id=task_config.get("id"),
+                                        instance_id=task_config.get("instance_id"),
+                                        config_version=task_config.get("config_version"),
                                         keyword=keyword,
                                         task_name=task_config.get(
                                             "task_name", "Untitled Task"
@@ -1443,6 +1469,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 if analysis_dispatcher is not None:
                     log_time("等待后台分析任务完成...")
                     await analysis_dispatcher.join()
+                    analysis_pending += getattr(analysis_dispatcher, "pending_count", 0)
                 log_time("任务执行完毕，浏览器将在5秒后自动关闭...")
                 await asyncio.sleep(5)
                 if debug_limit:
@@ -1491,6 +1518,14 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
         cleanup_task_images(task_config.get("task_name", "default"))
         return ScrapeResult(0, status="paused", reason=getattr(decision, "reason", ""))
 
+    if using_plan:
+        try:
+            target = await asyncio.to_thread(pending_analysis.current_target)
+            if target[0] != "chatgpt":
+                return await ai_failure("ai_unavailable")
+        except Exception:
+            return await ai_failure("ai_unavailable")
+
     for attempt in range(1, attempt_limit + 1):
         if attempt == 1:
             selected_account = None if ass_mode else _select_account()
@@ -1536,6 +1571,19 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 await _run_scrape_attempt(state_path, proxy_server, startup)
             finally:
                 startup.finish()
+            if analysis_pending:
+                return await ai_failure("ai_analysis_pending")
+            if using_plan and task_config.get("instance_id") and not debug_limit:
+                try:
+                    stats = await pending_analysis.retry_pending(
+                        task_config, limit=2, notifier=send_ntfy_notification
+                    )
+                    log_time(f"[AI补分析] 已恢复 {stats['recovered']} 条，失败 {stats['failed']} 条。")
+                    if stats["failed"]:
+                        return await ai_failure("ai_analysis_pending")
+                except Exception:
+                    log_time("[AI补分析] 无法确认待分析记录，保持原记录。")
+                    return await ai_failure("ai_analysis_pending")
             last_error = ""
             FAILURE_GUARD.record_success(task_name_for_guard)
             break

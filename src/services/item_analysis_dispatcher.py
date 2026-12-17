@@ -4,10 +4,12 @@
 """
 import asyncio
 import copy
+import hashlib
 import os
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional
 
+from src.services import pending_analysis
 from src.keyword_rule_engine import build_search_text, evaluate_keyword_rules
 
 
@@ -30,6 +32,9 @@ class ItemAnalysisJob:
     seller_id: Optional[str]
     zhima_credit_text: Optional[str]
     registration_duration_text: str
+    task_id: int | None = None
+    instance_id: str | None = None
+    config_version: int | None = None
 
 
 class ItemAnalysisDispatcher:
@@ -45,6 +50,7 @@ class ItemAnalysisDispatcher:
         ai_analyzer: AIAnalyzer,
         notifier: Notifier,
         saver: Saver,
+        initial_target: tuple[str, str, str] | None = None,
     ) -> None:
         self._semaphore = asyncio.Semaphore(max(1, concurrency))
         self._skip_ai_analysis = skip_ai_analysis
@@ -55,6 +61,9 @@ class ItemAnalysisDispatcher:
         self._saver = saver
         self._tasks: set[asyncio.Task] = set()
         self.completed_count = 0
+        self.pending_count = 0
+        self._initial_target = initial_target
+        self._target_lock = asyncio.Lock()
 
     def submit(self, job: ItemAnalysisJob) -> None:
         task = asyncio.create_task(self._process_with_limit(job))
@@ -74,9 +83,22 @@ class ItemAnalysisDispatcher:
         item_data = record.get("商品信息", {}) or {}
         record["卖家信息"] = await self._load_seller_info(job)
         record["ai_analysis"] = await self._build_analysis_result(job, record)
+        analysis = record["ai_analysis"]
+        if job.decision_mode == "ai" and analysis.get("pending"):
+            # Keep the original item in SQLite for replay without another scrape.
+            self.pending_count += 1
+            record["_pending_analysis"] = {
+                "task_id": job.task_id, "instance_id": job.instance_id,
+                "config_version": job.config_version,
+                "prompt_hash": hashlib.sha256((job.prompt_text or "").encode()).hexdigest(),
+                "target": pending_analysis.target_hash(self._initial_target),
+            }
+            if not await self._saver(record, job.keyword):
+                print("[AI分析] 待分析记录未新增，请检查重复商品或数据库状态。")
+            return
         if await self._saver(record, job.keyword):
             self.completed_count += 1
-        await self._notify_if_recommended(item_data, record["ai_analysis"])
+            await self._notify_if_recommended(item_data, analysis)
 
     async def _load_seller_info(self, job: ItemAnalysisJob) -> dict:
         seller_info = {}
@@ -95,6 +117,12 @@ class ItemAnalysisDispatcher:
             return self._build_keyword_result(job, record)
         if self._skip_ai_analysis:
             return self._build_skip_ai_result()
+        async with self._target_lock:
+            if self._initial_target is None:
+                self._initial_target = await asyncio.to_thread(pending_analysis.current_target)
+        # One failed analysis has already exhausted the provider's retries.
+        if self.pending_count:
+            return self._build_ai_error_result("AI 暂不可用，已加入待分析队列。")
         return await self._run_ai_analysis(job, record)
 
     def _build_keyword_result(self, job: ItemAnalysisJob, record: dict) -> dict:
@@ -113,6 +141,7 @@ class ItemAnalysisDispatcher:
         payload = {
             "analysis_source": "ai",
             "is_recommended": False,
+            "pending": True,
             "reason": reason,
             "keyword_hit_count": 0,
         }
@@ -132,13 +161,15 @@ class ItemAnalysisDispatcher:
                     "AI analysis returned None after retries.",
                     error="AI analysis returned None after retries.",
                 )
+            if type(ai_result.get("is_recommended")) is not bool or ai_result.get("error"):
+                return self._build_ai_error_result("AI 结果无效，等待补分析。")
+            ai_result.pop("pending", None)
             ai_result.setdefault("analysis_source", "ai")
             ai_result.setdefault("keyword_hit_count", 0)
             return ai_result
-        except Exception as exc:
+        except Exception:
             return self._build_ai_error_result(
-                f"AI分析异常: {exc}",
-                error=str(exc),
+                "AI 分析失败，等待补分析。", error="ai_analysis_failed",
             )
         finally:
             self._cleanup_images(image_paths)
@@ -150,6 +181,9 @@ class ItemAnalysisDispatcher:
         image_urls = item_data.get("商品图片列表", [])
         if not image_urls:
             return []
+        if self._initial_target and self._initial_target[0] == "chatgpt":
+            from src.services.chatgpt_inference import MAX_IMAGES
+            image_urls = image_urls[:MAX_IMAGES]
         return await self._image_downloader(
             item_data["商品ID"],
             image_urls,

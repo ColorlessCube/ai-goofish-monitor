@@ -201,6 +201,8 @@ cd web-ui && npm run build
 
 ### AI 与运行时
 
+个人自托管用户可以单独为商品分析启用 ChatGPT 套餐。首次使用请先完成浏览器授权和合成图测试。配置、用量保护、失败补分析及 NAS 登录步骤见 [使用 ChatGPT 套餐分析商品](docs/chatgpt-plan.md)。
+
 - `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL_NAME`：AI 模型接入必填项。
 - `PROXY_URL`：为 AI 请求单独指定 HTTP/SOCKS5 代理。
 - `RUN_HEADLESS` 默认 `true`。设为 `false` 启用有界面模式。Docker 未设置 `DISPLAY` 时由容器内的 Xvfb 提供独立显示。

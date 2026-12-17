@@ -182,6 +182,8 @@ cd web-ui && npm run build
 
 ### AI and Runtime
 
+Self-hosted users can opt into ChatGPT plan usage for item analysis. Sign in from a local browser, verify the model with a synthetic image, then enable it in Settings. See the [setup and recovery guide](docs/chatgpt-plan.md) for NAS login, request limits, and retry procedures.
+
 - `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL_NAME`: required AI model settings.
 - `PROXY_URL`: dedicated HTTP/SOCKS5 proxy for AI requests.
 - `RUN_HEADLESS` defaults to `true`. Set it to `false` for a headed browser. Docker uses a private Xvfb display if `DISPLAY` is unset.

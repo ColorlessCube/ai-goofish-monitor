@@ -35,6 +35,7 @@ export interface SellerInfo {
 }
 
 export interface AiAnalysis {
+  pending?: boolean;
   is_recommended: boolean;
   reason: string;
   analysis_source?: 'ai' | 'keyword';
