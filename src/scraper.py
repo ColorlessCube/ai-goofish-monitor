@@ -65,7 +65,8 @@ from src.services.item_analysis_dispatcher import (
 from src.services.price_filter import is_price_response
 from src.services.price_history_service import (
     build_market_reference,
-    load_price_snapshots,
+    load_reference_history,
+    snapshot_watermark,
     record_market_snapshots,
 )
 from src.services.result_storage_service import load_processed_link_keys
@@ -74,6 +75,10 @@ from src.services.search_pagination import (
     advance_search_page,
     is_search_results_response,
 )
+
+
+class PriceHistoryReadError(Exception):
+    """Local storage errors must not trigger browser retries or the site guard."""
 
 
 class RiskControlError(Exception):
@@ -669,10 +674,12 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
     history_run_id = datetime.now().strftime("%Y%m%d%H%M%S")
     history_seen_item_ids: set[str] = set()
     history_started = monotonic()
-    historical_snapshots = load_price_snapshots(keyword)
+    history_limit = await asyncio.to_thread(snapshot_watermark)
+    historical_snapshots = []
+    history_loaded = False
     links_started = monotonic()
-    processed_links = load_processed_link_keys(keyword)
-    log_time(f"[TaskStartup] history_ms={int((links_started - history_started) * 1000)} "
+    processed_links = await asyncio.to_thread(load_processed_link_keys, keyword)
+    log_time(f"[TaskStartup] history_boundary_ms={int((links_started - history_started) * 1000)} "
              f"dedup_ms={int((monotonic() - links_started) * 1000)}")
     if processed_links:
         print(f"LOG: 已加载 {len(processed_links)} 个历史商品用于去重。")
@@ -743,7 +750,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
     async def _run_scrape_attempt(
         state_file: Optional[str], proxy_server: Optional[str], startup: BrowserStartup,
     ) -> int:
-        nonlocal failure_phase, processed_item_count
+        nonlocal failure_phase, processed_item_count, history_loaded
         stop_scraping = False
         failure_phase = "浏览器启动"
         runtime = BrowserRuntime(_resolve_browser_channel(), RUN_HEADLESS, RUNNING_IN_DOCKER)
@@ -1219,6 +1226,18 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                         log_time(
                             f"[页内进度 {i}/{total_items_on_page}] 发现新商品，获取详情: {item_data['商品标题'][:30]}..."
                         )
+                        if not history_loaded:
+                            failure_phase = "历史价格读取"
+                            load_started = monotonic()
+                            try:
+                                previous = await asyncio.to_thread(load_reference_history, keyword, history_limit)
+                            except Exception:
+                                raise PriceHistoryReadError() from None
+                            historical_snapshots[:0] = previous
+                            history_loaded = True
+                            log_time(f"[TaskHistory] history_ms={int((monotonic() - load_started) * 1000)} "
+                                     f"rows={len(previous)}")
+                            del previous
                         # --- 修改: 访问详情页前的等待时间，模拟用户在列表页上看了一会儿 ---
                         await random_sleep(2, 4)  # 原来是 (2, 4)
 
@@ -1403,7 +1422,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
             except asyncio.CancelledError:
                 log_time("收到取消信号，正在终止当前爬虫任务...")
                 raise
-            except (RiskControlError, LoginRequiredError, SearchResultError):
+            except (RiskControlError, LoginRequiredError, SearchResultError, PriceHistoryReadError):
                 raise
             except Exception as e:
                 if type(e).__name__ == "TargetClosedError":
@@ -1525,6 +1544,10 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
             await _notify_source_failure(task_config, str(e), phase=failure_phase)
             cleanup_task_images(task_config.get("task_name", "default"))
             return ScrapeResult(processed_item_count, status="source_unavailable", reason=str(e))
+        except PriceHistoryReadError:
+            print("本地历史价格读取失败，本轮停止，未计入闲鱼访问失败。")
+            cleanup_task_images(task_config.get("task_name", "default"))
+            return ScrapeResult(processed_item_count, status="failed", reason="price_history_read_failed")
         except SearchResultError:
             last_error = "site_search_invalid"
             print(f"无法确认商品列表或发布时间，阶段={failure_phase}。")

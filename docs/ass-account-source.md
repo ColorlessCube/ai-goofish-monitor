@@ -45,5 +45,5 @@ ASS_UNSPECIFIED_SAMESITE=reject
 浏览器通道和显示模式对所有任务生效。配置 `BROWSER_CHANNEL` 时可选 `chromium`、`chrome`、`msedge`，应先确认镜像或本地已有对应浏览器。留空时 Docker 使用 Chromium，本地沿用 `LOGIN_IS_EDGE`。非法值以 `browser_channel_invalid` 停止本轮尝试。Docker 为每次启动提供独立的临时崩溃转储目录，关闭崩溃报告，退出时清理目录。ASS 的 Cookie 来源不会改变这些运行参数，保留浏览器安全隔离。原有本地账号仍沿用其兼容参数。
 
 - 生产修改 `RUN_HEADLESS` 或 `BROWSER_CHANNEL` 时，核对 Compose 注入的环境与挂载的配置文件一致，重新创建容器后检查实际任务日志。
-- `[TaskStartup]` 给出脚本入口至导入结束、任务配置读取、任务和提示准备、历史价格以及去重链接加载的耗时。计时从 Python 脚本入口开始，不含进程创建和解释器初始化。
+- `[TaskStartup]` 给出脚本入口至导入结束、任务配置读取、任务和提示准备、历史价格快照最大 ID 以及去重链接加载的耗时。首次遇到未去重商品时，才读取此 ID 以前（含该 ID）的价格参考字段，并记录 `[TaskHistory]` 的耗时和条数。无新商品或首页拒绝时不读取整批历史。延迟读取失败单独返回 `price_history_read_failed`，不重试浏览器，也不计入网站失败保护。计时从 Python 脚本入口开始，不含进程创建和解释器初始化。
 - `[BrowserStartup]` 按尝试记录通道、实际版本、无头与容器开关、是否启动独立显示，以及账号读取、显示准备、Playwright 初始化、启动浏览器、创建上下文、页面准备、首页导航和检查的毫秒耗时。首页检查包含原有停留时间。`stopped_at` 为空表示首页检查已通过，搜索结果另见 `[InitialSearch]`。未成功启动或无法确认版本时 `version` 为空。

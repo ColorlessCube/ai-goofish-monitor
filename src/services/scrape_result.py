@@ -15,6 +15,8 @@ class ScrapeResult(int):
         result.status = status
         if status == 'source_unavailable':
             result.reason = safe_source_reason(reason)
+        elif status == 'failed' and reason == 'price_history_read_failed':
+            result.reason = 'price_history_read_failed'
         elif status in {'paused', 'failed'}:
             result.reason = reason if reason in WEBSITE_FAULTS else 'browser_operation_failed'
         else:

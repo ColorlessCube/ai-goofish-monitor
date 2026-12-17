@@ -96,7 +96,7 @@ def test_ass_launch_and_timings_are_safe(browser_run, monkeypatch, capsys, headl
     assert ("env" in launched[0]) is not headless
     assert "--disable-web-security" not in launched[0]["args"]
     output = capsys.readouterr().out
-    assert "history_ms=" in output and "dedup_ms=" in output
+    assert "history_boundary_ms=" in output and "dedup_ms=" in output
     assert "SECRET" not in output and "XAUTHORITY" not in output
     diag = trace(output)
     assert diag["xvfb"] is not headless and diag["headless"] is headless
