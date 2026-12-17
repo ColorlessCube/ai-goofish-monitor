@@ -2,8 +2,10 @@ import asyncio
 import json
 import os
 import random
+from contextlib import AsyncExitStack
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from typing import Optional
 from urllib.parse import urlencode, urlsplit
 
@@ -48,11 +50,13 @@ from src.failure_guard import FailureGuard
 from src.services.task_failure_notices import build_task_failure_notice, safe_source_reason
 from src.services.source_notice_throttle import reserve_source_notice
 from src.services.scrape_result import ScrapeResult
+from src.services import chatgpt_policy, pending_analysis
 from src.services.account_strategy_service import resolve_account_runtime_plan, uses_ass_account
 from src.infrastructure.credentials.ass_session_client import (
     AssCredentialsError, AssSessionClient, AssSessionSettings, BrowserSession, PRIMARY_ORIGIN,
 )
 from src.services.browser_display import BrowserDisplayError, browser_display
+from src.services.browser_runtime import CHANNELS, BrowserChannelError, BrowserRuntime, BrowserStartup
 from src.services.initial_search import InitialSearch
 from src.services.publish_window import SearchResultError, choose_publish_option, filter_last_day
 from src.services.item_analysis_dispatcher import (
@@ -62,7 +66,8 @@ from src.services.item_analysis_dispatcher import (
 from src.services.price_filter import is_price_response
 from src.services.price_history_service import (
     build_market_reference,
-    load_price_snapshots,
+    load_reference_history,
+    snapshot_watermark,
     record_market_snapshots,
 )
 from src.services.result_storage_service import load_processed_link_keys
@@ -71,6 +76,10 @@ from src.services.search_pagination import (
     advance_search_page,
     is_search_results_response,
 )
+
+
+class PriceHistoryReadError(Exception):
+    """Local storage errors must not trigger browser retries or the site guard."""
 
 
 class RiskControlError(Exception):
@@ -98,6 +107,11 @@ def _is_login_url(url: str) -> bool:
 
 def _resolve_browser_channel() -> str:
     global EDGE_DOCKER_WARNING_PRINTED
+    override = os.getenv("BROWSER_CHANNEL", "").strip().lower()
+    if override:
+        if override not in CHANNELS:
+            raise BrowserChannelError("browser_channel_invalid")
+        return override
     if RUNNING_IN_DOCKER:
         if LOGIN_IS_EDGE and not EDGE_DOCKER_WARNING_PRINTED:
             print(
@@ -156,7 +170,7 @@ async def _notify_task_failure(
     formatted_reason = _format_failure_reason(reason)
     if uses_ass_account(task_config) and formatted_reason not in {
         "site_login_required", "site_risk_control", "site_browser_rejected",
-        "browser_display_unavailable", "site_search_invalid", "browser_timeout",
+        "browser_display_unavailable", "browser_channel_invalid", "site_search_invalid", "browser_timeout",
         "未找到可用的代理地址，无法继续执行任务。",
     }:
         formatted_reason = "browser_operation_failed"
@@ -657,11 +671,34 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
         new_publish_option = ""
     region_filter = (task_config.get("region") or "").strip()
 
-    processed_links = set()
+    analysis_pending = 0
+    using_plan = decision_mode == "ai" and chatgpt_policy.enabled()
+    target = ("api", "", "")
+
+    async def ai_failure(reason):
+        log_time(f"[AI分析] {reason}，未计入网站失败保护。")
+        try:
+            if await asyncio.to_thread(chatgpt_policy.notify_due):
+                product = {"商品标题": "闲鱼监控 AI 分析未完成", "商品链接": "#",
+                           "当前售价": "N/A", "notification_type": "task_failure"}
+                await send_ntfy_notification(
+                    product, "请检查模型授权、用量和可用性。失败记录可在恢复后补分析。"
+                )
+        except Exception:
+            log_time("[AI分析] 告警发送状态未知。")
+        cleanup_task_images(task_config.get("task_name", "default"))
+        return ScrapeResult(processed_item_count, status="failed", reason=reason)
+
     history_run_id = datetime.now().strftime("%Y%m%d%H%M%S")
     history_seen_item_ids: set[str] = set()
-    historical_snapshots = load_price_snapshots(keyword)
-    processed_links = load_processed_link_keys(keyword)
+    history_started = monotonic()
+    history_limit = await asyncio.to_thread(snapshot_watermark)
+    historical_snapshots = []
+    history_loaded = False
+    links_started = monotonic()
+    processed_links = await asyncio.to_thread(load_processed_link_keys, keyword)
+    log_time(f"[TaskStartup] history_boundary_ms={int((links_started - history_started) * 1000)} "
+             f"dedup_ms={int((monotonic() - links_started) * 1000)}")
     if processed_links:
         print(f"LOG: 已加载 {len(processed_links)} 个历史商品用于去重。")
     else:
@@ -728,9 +765,15 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
 
     failure_phase = "任务执行"
 
-    async def _run_scrape_attempt(state_file: Optional[str], proxy_server: Optional[str]) -> int:
-        nonlocal failure_phase, processed_item_count
+    async def _run_scrape_attempt(
+        state_file: Optional[str], proxy_server: Optional[str], startup: BrowserStartup,
+    ) -> int:
+        nonlocal failure_phase, processed_item_count, history_loaded, analysis_pending
         stop_scraping = False
+        failure_phase = "浏览器启动"
+        runtime = BrowserRuntime(_resolve_browser_channel(), RUN_HEADLESS, RUNNING_IN_DOCKER)
+        startup.configure(runtime)
+        startup.begin("ass_read" if ass_mode else "local_read")
         ass_session = None
         snapshot_data = None
         if ass_mode:
@@ -751,10 +794,16 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 print(f"警告：读取登录状态文件失败，将直接按路径使用: {e}")
 
         failure_phase = "浏览器启动"
-        async with (
-            browser_display(headless=RUN_HEADLESS, docker=RUNNING_IN_DOCKER) as display,
-            async_playwright() as p,
-        ):
+        async with AsyncExitStack() as stack:
+            startup.begin("display")
+            display = await stack.enter_async_context(
+                browser_display(headless=runtime.headless, docker=runtime.docker)
+            )
+            startup.display_started(display)
+            launch_kwargs = runtime.launch_options(stack, display, proxy_server=proxy_server)
+            startup.begin("playwright")
+            p = await stack.enter_async_context(async_playwright())
+            startup.begin("launch")
             # 反检测启动参数
             launch_args = [
                 "--disable-blink-features=AutomationControlled",
@@ -765,14 +814,12 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 "--disable-features=IsolateOrigins,site-per-process",
             ]
 
-            # ASS 使用标准 Chromium 默认参数，保留同源策略和站点隔离。
-            launch_kwargs = {"headless": RUN_HEADLESS, "args": [] if ass_mode else launch_args, **display}
-            if proxy_server:
-                launch_kwargs["proxy"] = {"server": proxy_server}
-
-            launch_kwargs["channel"] = _resolve_browser_channel()
-
+            # Only legacy local sessions retain their historical launch options.
+            if not ass_mode:
+                launch_kwargs["args"].extend(launch_args)
             browser = await p.chromium.launch(**launch_kwargs)
+            startup.browser_started(browser)
+            startup.begin("context")
 
             context_kwargs = _default_context_options()
             storage_state_arg = state_file
@@ -806,18 +853,24 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                     raise
             else:
                 context = await browser.new_context(storage_state=storage_state_arg, **context_kwargs)
+            startup.begin("page")
             seller_profile_cache = SellerProfileCache(
                 ttl_seconds=_get_seller_profile_cache_ttl(task_config)
             )
+            async def analyze_item(record, images, prompt):
+                return await get_ai_analysis(record, images, prompt, require_chatgpt=using_plan,
+                                             expected_target=target)
+
             analysis_dispatcher = ItemAnalysisDispatcher(
-                concurrency=_get_ai_analysis_concurrency(task_config),
-                skip_ai_analysis=SKIP_AI_ANALYSIS,
+                initial_target=target,
+                concurrency=1 if using_plan else _get_ai_analysis_concurrency(task_config),
+                skip_ai_analysis=SKIP_AI_ANALYSIS and not using_plan,
                 seller_loader=lambda user_id: seller_profile_cache.get_or_load(
                     str(user_id),
                     lambda seller_key: scrape_user_profile(context, seller_key, ass_session=ass_session),
                 ),
                 image_downloader=download_all_images,
-                ai_analyzer=get_ai_analysis,
+                ai_analyzer=analyze_item,
                 notifier=send_ntfy_notification,
                 saver=save_to_jsonl,
             )
@@ -851,6 +904,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
 
             try:
                 failure_phase = "首页访问"
+                startup.begin("home_navigation")
                 # 步骤 0 - 模拟真实用户：先访问首页（重要的反检测措施）
                 log_time("步骤 0 - 模拟真实用户访问首页...")
                 await page.goto(
@@ -858,6 +912,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                     wait_until="domcontentloaded",
                     timeout=30000,
                 )
+                startup.begin("home_check")
                 log_time("[反爬] 在首页停留，模拟浏览...")
                 await random_sleep(1, 2)
 
@@ -866,6 +921,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 await random_sleep(1, 2)
 
                 await _check_site_access(page, homepage=True)
+                startup.finish(ready=True)
                 log_time("步骤 1 - 导航到搜索结果页...")
                 # 使用 'q' 参数构建正确的搜索URL，并进行URL编码
                 params = {"q": keyword}
@@ -1193,6 +1249,18 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                         log_time(
                             f"[页内进度 {i}/{total_items_on_page}] 发现新商品，获取详情: {item_data['商品标题'][:30]}..."
                         )
+                        if not history_loaded:
+                            failure_phase = "历史价格读取"
+                            load_started = monotonic()
+                            try:
+                                previous = await asyncio.to_thread(load_reference_history, keyword, history_limit)
+                            except Exception:
+                                raise PriceHistoryReadError() from None
+                            historical_snapshots[:0] = previous
+                            history_loaded = True
+                            log_time(f"[TaskHistory] history_ms={int((monotonic() - load_started) * 1000)} "
+                                     f"rows={len(previous)}")
+                            del previous
                         # --- 修改: 访问详情页前的等待时间，模拟用户在列表页上看了一会儿 ---
                         await random_sleep(2, 4)  # 原来是 (2, 4)
 
@@ -1310,6 +1378,9 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
 
                                 analysis_dispatcher.submit(
                                     ItemAnalysisJob(
+                                        task_id=task_config.get("id"),
+                                        instance_id=task_config.get("instance_id"),
+                                        config_version=task_config.get("config_version"),
                                         keyword=keyword,
                                         task_name=task_config.get(
                                             "task_name", "Untitled Task"
@@ -1377,6 +1448,8 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
             except asyncio.CancelledError:
                 log_time("收到取消信号，正在终止当前爬虫任务...")
                 raise
+            except (RiskControlError, LoginRequiredError, SearchResultError, PriceHistoryReadError):
+                raise
             except Exception as e:
                 if type(e).__name__ == "TargetClosedError":
                     if ass_mode:
@@ -1384,8 +1457,6 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                     log_time("浏览器已关闭，忽略后续异常（可能是任务被停止）。")
                     return processed_item_count
                 if failure_phase.startswith("初始搜索"):
-                    if isinstance(e, (LoginRequiredError, RiskControlError, SearchResultError)):
-                        raise
                     raise RuntimeError("browser_operation_failed") from None
                 if "passport.goofish.com" in str(e):
                     raise LoginRequiredError(
@@ -1394,9 +1465,11 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 print(f"\n爬取过程中发生未知错误: {_public_error(e, ass_mode)}")
                 raise
             finally:
+                startup.finish()
                 if analysis_dispatcher is not None:
                     log_time("等待后台分析任务完成...")
                     await analysis_dispatcher.join()
+                    analysis_pending += getattr(analysis_dispatcher, "pending_count", 0)
                 log_time("任务执行完毕，浏览器将在5秒后自动关闭...")
                 await asyncio.sleep(5)
                 if debug_limit:
@@ -1445,6 +1518,14 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
         cleanup_task_images(task_config.get("task_name", "default"))
         return ScrapeResult(0, status="paused", reason=getattr(decision, "reason", ""))
 
+    if using_plan:
+        try:
+            target = await asyncio.to_thread(pending_analysis.current_target)
+            if target[0] != "chatgpt":
+                return await ai_failure("ai_unavailable")
+        except Exception:
+            return await ai_failure("ai_unavailable")
+
     for attempt in range(1, attempt_limit + 1):
         if attempt == 1:
             selected_account = None if ass_mode else _select_account()
@@ -1480,12 +1561,29 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
         last_state_path = state_path
         proxy_server = selected_proxy.value if selected_proxy else None
         if rotation_settings["account_enabled"]:
-            print(f"账号轮换：使用登录状态 {state_path}")
+            print("账号轮换：使用已选登录状态。")
         if rotation_settings["proxy_enabled"] and proxy_server:
-            print(f"IP 轮换：使用代理 {proxy_server}")
+            print("IP 轮换：使用已选代理。")
 
         try:
-            await _run_scrape_attempt(state_path, proxy_server)
+            startup = BrowserStartup(attempt=attempt, headless=RUN_HEADLESS, docker=RUNNING_IN_DOCKER)
+            try:
+                await _run_scrape_attempt(state_path, proxy_server, startup)
+            finally:
+                startup.finish()
+            if analysis_pending:
+                return await ai_failure("ai_analysis_pending")
+            if using_plan and task_config.get("instance_id") and not debug_limit:
+                try:
+                    stats = await pending_analysis.retry_pending(
+                        task_config, limit=2, notifier=send_ntfy_notification
+                    )
+                    log_time(f"[AI补分析] 已恢复 {stats['recovered']} 条，失败 {stats['failed']} 条。")
+                    if stats["failed"]:
+                        return await ai_failure("ai_analysis_pending")
+                except Exception:
+                    log_time("[AI补分析] 无法确认待分析记录，保持原记录。")
+                    return await ai_failure("ai_analysis_pending")
             last_error = ""
             FAILURE_GUARD.record_success(task_name_for_guard)
             break
@@ -1494,9 +1592,17 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
             await _notify_source_failure(task_config, str(e), phase=failure_phase)
             cleanup_task_images(task_config.get("task_name", "default"))
             return ScrapeResult(processed_item_count, status="source_unavailable", reason=str(e))
+        except PriceHistoryReadError:
+            print("本地历史价格读取失败，本轮停止，未计入闲鱼访问失败。")
+            cleanup_task_images(task_config.get("task_name", "default"))
+            return ScrapeResult(processed_item_count, status="failed", reason="price_history_read_failed")
         except SearchResultError:
             last_error = "site_search_invalid"
             print(f"无法确认商品列表或发布时间，阶段={failure_phase}。")
+            break
+        except BrowserChannelError:
+            last_error = "browser_channel_invalid"
+            print("BROWSER_CHANNEL 配置无效，已停止本轮任务。")
             break
         except BrowserDisplayError:
             last_error = "browser_display_unavailable"

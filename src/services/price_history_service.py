@@ -156,6 +156,34 @@ def record_market_snapshots(
     return records
 
 
+def snapshot_watermark() -> int:
+    """Freeze the pre-run boundary without reading all prices or holding a transaction."""
+    bootstrap_sqlite_storage()
+    with sqlite_connection() as conn:
+        return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM price_snapshots").fetchone()[0])
+
+
+def load_reference_history(keyword: str, through_id: int) -> list[dict]:
+    """Minimal fields needed by build_market_reference, in the original stable order.
+
+    Rows recorded by the running scrape are appended separately. Keep the startup
+    boundary even when the first new item is found on page two or a later attempt.
+    """
+    if not through_id:
+        return []
+    with sqlite_connection() as conn:
+        cursor = conn.execute(
+            """
+            SELECT item_id, price, snapshot_time, run_id
+            FROM price_snapshots
+            WHERE keyword_slug = ? AND id <= ?
+            ORDER BY snapshot_time ASC, id ASC
+            """,
+            (normalize_keyword_slug(keyword), through_id),
+        )
+        return [dict(row) for row in cursor]
+
+
 def load_price_snapshots(keyword: str) -> list[dict]:
     bootstrap_sqlite_storage()
     with sqlite_connection() as conn:

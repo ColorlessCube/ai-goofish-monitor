@@ -164,7 +164,7 @@ def _save_result_record_sync(record: dict, keyword: str) -> bool:
         keyword_hit_count = 0
 
     with sqlite_connection() as conn:
-        conn.execute(
+        cursor = conn.execute(
             """
             INSERT OR IGNORE INTO result_items (
                 result_filename, keyword, task_name, crawl_time, publish_time, price,
@@ -186,13 +186,15 @@ def _save_result_record_sync(record: dict, keyword: str) -> bool:
                 link_unique_key,
                 (record.get("卖家信息", {}) or {}).get("卖家昵称") or item.get("卖家昵称"),
                 1 if analysis.get("is_recommended") else 0,
-                analysis.get("analysis_source"),
+                # Keep the public source "ai". Use the existing composite index
+                # to find unfinished work without decoding every history row.
+                "ai_pending" if record.get("_pending_analysis") else analysis.get("analysis_source"),
                 keyword_hit_count,
                 json.dumps(record, ensure_ascii=False),
             ),
         )
         conn.commit()
-    return True
+        return cursor.rowcount == 1
 
 
 def load_processed_link_keys(keyword: str) -> set[str]:

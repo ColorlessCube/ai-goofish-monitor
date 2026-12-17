@@ -1,3 +1,7 @@
+from time import monotonic
+
+_ENTRY_TIME = monotonic()
+
 import asyncio
 import sys
 import os
@@ -14,8 +18,13 @@ from src.services.scrape_result import ScrapeResult
 from src.services.account_strategy_service import uses_ass_account
 from src.services.prompt_assets import read_prompt
 
+_IMPORTS_DONE = monotonic()
+
 
 async def main():
+    started = monotonic()
+    if __name__ == "__main__":
+        print(f"[TaskStartup] imports_ms={int((_IMPORTS_DONE - _ENTRY_TIME) * 1000)}", flush=True)
     parser = argparse.ArgumentParser(
         description="闲鱼商品监控脚本，支持多任务配置和实时AI分析。",
         epilog="""
@@ -56,6 +65,7 @@ async def main():
         tasks = await repository.find_all()
         tasks_config = [task.model_dump() for task in tasks]
 
+    tasks_loaded = monotonic()
     # Select before loading any prompts/cookies. Reject ambiguous legacy names.
     if args.task_id is not None:
         tasks_config = [task for task in tasks_config if task.get("id") == args.task_id and task.get("instance_id") == args.task_instance]
@@ -213,6 +223,9 @@ async def main():
         except NotImplementedError:
             pass
 
+    if __name__ == "__main__":
+        print(f"[TaskStartup] config_ms={int((tasks_loaded - started) * 1000)} "
+              f"prepare_ms={int((monotonic() - tasks_loaded) * 1000)}", flush=True)
     tasks = []
     for task_conf in active_task_configs:
         print(f"-> 任务 '{task_conf['task_name']}' 已加入执行队列。")

@@ -13,6 +13,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { toast } from '@/components/ui/toast'
 import { getPromptContent, listPrompts, updatePrompt } from '@/api/prompts'
+import ChatGPTSettingsPanel from '@/components/settings/ChatGPTSettingsPanel.vue'
 import NotificationSettingsPanel from '@/components/settings/NotificationSettingsPanel.vue'
 import RotationSettingsPanel from '@/components/settings/RotationSettingsPanel.vue'
 const { t } = useI18n()
@@ -196,7 +197,8 @@ watch(selectedPrompt, async (value) => {
       </TabsList>
 
       <!-- AI Tab -->
-      <TabsContent value="ai">
+      <TabsContent value="ai" class="space-y-4">
+        <ChatGPTSettingsPanel />
         <Card>
           <CardHeader>
             <CardTitle>{{ t('settings.ai.title') }}</CardTitle>

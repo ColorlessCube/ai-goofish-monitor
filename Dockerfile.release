@@ -34,6 +34,7 @@ COPY --from=frontend-builder /dist /app/dist
 
 COPY src /app/src
 COPY spider_v2.py /app/spider_v2.py
+COPY scripts/chatgpt_login.py scripts/retry_pending_analysis.py /app/scripts/
 COPY prompts /app/prompts
 COPY static /app/static
 COPY config.json.example /app/config.json.example

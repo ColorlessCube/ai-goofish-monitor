@@ -82,7 +82,7 @@ class Guard:
 @pytest.fixture
 def scraper(monkeypatch, tmp_path):
     s = importlib.import_module('src.scraper')
-    monkeypatch.setattr(s, 'load_price_snapshots', lambda *a: [])
+    monkeypatch.setattr(s, 'snapshot_watermark', lambda: 0)
     monkeypatch.setattr(s, 'load_processed_link_keys', lambda *a: set())
     monkeypatch.setattr(s, 'cleanup_task_images', lambda *a: None)
     monkeypatch.setattr(s, 'load_state_files', lambda *a: (_ for _ in ()).throw(AssertionError('local-pool-forbidden')))

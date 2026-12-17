@@ -16,3 +16,4 @@ qrcode
 pytest
 pytest-asyncio
 coverage
+PyJWT[crypto]>=2.10.1,<3

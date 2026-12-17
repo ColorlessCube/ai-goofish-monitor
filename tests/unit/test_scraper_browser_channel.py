@@ -2,6 +2,7 @@ import importlib
 
 
 def _load_scraper(monkeypatch, *, login_is_edge: bool, running_in_docker: bool):
+    monkeypatch.delenv("BROWSER_CHANNEL", raising=False)
     monkeypatch.setenv("LOGIN_IS_EDGE", "true" if login_is_edge else "false")
     monkeypatch.setenv("RUNNING_IN_DOCKER", "true" if running_in_docker else "false")
 

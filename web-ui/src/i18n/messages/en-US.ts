@@ -201,6 +201,7 @@ const enUS = {
     card: {
       curated: 'Curated',
       strongRecommend: 'Strong Buy',
+      analysisPending: 'Analysis pending',
       notRecommended: 'Skip',
       pending: 'Watch',
       analyzing: 'AI is still analyzing the potential value of this item...',
@@ -243,8 +244,8 @@ const enUS = {
     },
     notifications: { saved: 'Notification settings saved.', saveFailed: 'Failed to save notification settings.', testFailed: 'Notification test failed.' },
     ai: {
-      title: 'AI Model Settings',
-      description: 'Configure the LLM used for item analysis.',
+      title: 'OpenAI-compatible API',
+      description: 'Used for task generation and for item analysis when the API is selected.',
       keyPlaceholder: 'Leave blank to keep current value',
       keyConfigured: 'Configured and intentionally not echoed back.',
       keyMissing: 'Not configured and intentionally not echoed back.',

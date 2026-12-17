@@ -295,8 +295,20 @@ async def send_ntfy_notification(product_data, reason):
     return results
 
 
-async def get_ai_analysis(product_data, image_paths=None, prompt_text=""):
+async def get_ai_analysis(product_data, image_paths=None, prompt_text="", *, require_chatgpt=False, expected_target=None):
     """将完整的商品JSON数据和所有图片发送给 AI 进行分析（异步）。"""
+    from src.services import chatgpt_policy
+    plan_active = chatgpt_policy.enabled()
+    if expected_target and expected_target[0] == "api" and plan_active:
+        raise chatgpt_policy.PlanError("plan_changed")
+    if require_chatgpt or plan_active:
+        from src.services import chatgpt_auth, chatgpt_inference
+        try:
+            return await asyncio.to_thread(chatgpt_inference.analyze, product_data, image_paths, prompt_text,
+                                           expected_target=expected_target)
+        except (chatgpt_auth.ChatGPTAuthError, chatgpt_policy.PlanError) as exc:
+            safe_print(f"   [AI分析] ChatGPT 调用未完成 ({exc})")
+            raise
     if not client:
         safe_print("   [AI分析] 错误：AI客户端未初始化，跳过分析。")
         return None

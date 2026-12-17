@@ -201,6 +201,7 @@ const zhCN = {
     card: {
       curated: '精选',
       strongRecommend: '强烈推荐',
+      analysisPending: '待分析',
       notRecommended: '不建议购买',
       pending: '待观察',
       analyzing: 'AI 正在分析该商品的潜在价值...',
@@ -243,8 +244,8 @@ const zhCN = {
     },
     notifications: { saved: '通知设置已保存', saveFailed: '通知设置保存失败', testFailed: '通知测试失败' },
     ai: {
-      title: 'AI 模型设置',
-      description: '配置用于商品分析的大语言模型。',
+      title: '兼容 OpenAI 的 API',
+      description: '用于生成任务，以及分析服务选为 API 时的商品分析。',
       keyPlaceholder: '留空表示不修改',
       keyConfigured: '已配置，为安全起见不回显。',
       keyMissing: '未配置，为安全起见不回显。',

@@ -80,7 +80,7 @@ def test_real_cli_main_distinguishes_terminal_outcomes(browser_run, cli_main, ca
 def test_real_cli_main_redacts_unexpected_ass_exception(scraper, cli_main, monkeypatch, capsys):
     s, _ = scraper
     def fail(*args): raise RuntimeError('SENSITIVE_COOKIE token=SECRET')
-    monkeypatch.setattr(s, 'load_price_snapshots', fail)
+    monkeypatch.setattr(s, 'snapshot_watermark', fail)
     asyncio.run(cli_main())
     output = capsys.readouterr().out
     assert 'SENSITIVE' not in output and 'SECRET' not in output

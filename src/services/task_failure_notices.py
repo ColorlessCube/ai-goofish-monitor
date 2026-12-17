@@ -11,6 +11,10 @@ WEBSITE_FAULTS = {
         '闲鱼拒绝当前浏览器', '页面提示非法访问，要求使用正常浏览器。',
         '请检查运行环境并在正常浏览器中确认访问权限。仅凭此提示无法判断登录是否过期。',
     ),
+    'browser_channel_invalid': (
+        '浏览器通道配置错误', '服务未启动浏览器。',
+        '检查 BROWSER_CHANNEL，仅支持 chromium、chrome、msedge 或留空使用默认值。',
+    ),
     'browser_display_unavailable': (
         '浏览器显示服务不可用', '有界面模式未能启动本地显示服务。',
         '检查容器内的 Xvfb 安装、运行权限和临时目录。',
