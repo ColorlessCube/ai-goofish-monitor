@@ -203,9 +203,10 @@ cd web-ui && npm run build
 
 - `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL_NAME`：AI 模型接入必填项。
 - `PROXY_URL`：为 AI 请求单独指定 HTTP/SOCKS5 代理。
-- `RUN_HEADLESS`：是否以无头模式运行爬虫；Docker 中应保持 `true`。
+- `RUN_HEADLESS` 默认 `true`。设为 `false` 启用有界面模式。Docker 未设置 `DISPLAY` 时由容器内的 Xvfb 提供独立显示。
 - `SERVER_PORT`：后端监听端口，默认 `8000`。
-- `LOGIN_IS_EDGE`：本地环境可切换为 Edge 内核；Docker 镜像未内置 Edge，容器内会固定使用 Chromium。
+- `BROWSER_CHANNEL` 可显式选择已安装的 `chromium`、`chrome` 或 `msedge`。Docker 标准镜像只提供 Chromium。
+- `LOGIN_IS_EDGE` 在未设置通道时控制本地 Chrome 与 Edge 的选择。Docker 默认使用 Chromium。
 - `PCURL_TO_MOBILE`：是否将 PC 商品链接转换为移动端链接。
 
 ### 通知

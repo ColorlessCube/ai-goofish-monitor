@@ -2,8 +2,10 @@ import asyncio
 import json
 import os
 import random
+from contextlib import AsyncExitStack
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from typing import Optional
 from urllib.parse import urlencode, urlsplit
 
@@ -53,6 +55,7 @@ from src.infrastructure.credentials.ass_session_client import (
     AssCredentialsError, AssSessionClient, AssSessionSettings, BrowserSession, PRIMARY_ORIGIN,
 )
 from src.services.browser_display import BrowserDisplayError, browser_display
+from src.services.browser_runtime import CHANNELS, BrowserChannelError, BrowserRuntime, BrowserStartup
 from src.services.initial_search import InitialSearch
 from src.services.publish_window import SearchResultError, choose_publish_option, filter_last_day
 from src.services.item_analysis_dispatcher import (
@@ -98,6 +101,11 @@ def _is_login_url(url: str) -> bool:
 
 def _resolve_browser_channel() -> str:
     global EDGE_DOCKER_WARNING_PRINTED
+    override = os.getenv("BROWSER_CHANNEL", "").strip().lower()
+    if override:
+        if override not in CHANNELS:
+            raise BrowserChannelError("browser_channel_invalid")
+        return override
     if RUNNING_IN_DOCKER:
         if LOGIN_IS_EDGE and not EDGE_DOCKER_WARNING_PRINTED:
             print(
@@ -156,7 +164,7 @@ async def _notify_task_failure(
     formatted_reason = _format_failure_reason(reason)
     if uses_ass_account(task_config) and formatted_reason not in {
         "site_login_required", "site_risk_control", "site_browser_rejected",
-        "browser_display_unavailable", "site_search_invalid", "browser_timeout",
+        "browser_display_unavailable", "browser_channel_invalid", "site_search_invalid", "browser_timeout",
         "未找到可用的代理地址，无法继续执行任务。",
     }:
         formatted_reason = "browser_operation_failed"
@@ -660,8 +668,12 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
     processed_links = set()
     history_run_id = datetime.now().strftime("%Y%m%d%H%M%S")
     history_seen_item_ids: set[str] = set()
+    history_started = monotonic()
     historical_snapshots = load_price_snapshots(keyword)
+    links_started = monotonic()
     processed_links = load_processed_link_keys(keyword)
+    log_time(f"[TaskStartup] history_ms={int((links_started - history_started) * 1000)} "
+             f"dedup_ms={int((monotonic() - links_started) * 1000)}")
     if processed_links:
         print(f"LOG: 已加载 {len(processed_links)} 个历史商品用于去重。")
     else:
@@ -728,9 +740,15 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
 
     failure_phase = "任务执行"
 
-    async def _run_scrape_attempt(state_file: Optional[str], proxy_server: Optional[str]) -> int:
+    async def _run_scrape_attempt(
+        state_file: Optional[str], proxy_server: Optional[str], startup: BrowserStartup,
+    ) -> int:
         nonlocal failure_phase, processed_item_count
         stop_scraping = False
+        failure_phase = "浏览器启动"
+        runtime = BrowserRuntime(_resolve_browser_channel(), RUN_HEADLESS, RUNNING_IN_DOCKER)
+        startup.configure(runtime)
+        startup.begin("ass_read" if ass_mode else "local_read")
         ass_session = None
         snapshot_data = None
         if ass_mode:
@@ -751,10 +769,16 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 print(f"警告：读取登录状态文件失败，将直接按路径使用: {e}")
 
         failure_phase = "浏览器启动"
-        async with (
-            browser_display(headless=RUN_HEADLESS, docker=RUNNING_IN_DOCKER) as display,
-            async_playwright() as p,
-        ):
+        async with AsyncExitStack() as stack:
+            startup.begin("display")
+            display = await stack.enter_async_context(
+                browser_display(headless=runtime.headless, docker=runtime.docker)
+            )
+            startup.display_started(display)
+            launch_kwargs = runtime.launch_options(stack, display, proxy_server=proxy_server)
+            startup.begin("playwright")
+            p = await stack.enter_async_context(async_playwright())
+            startup.begin("launch")
             # 反检测启动参数
             launch_args = [
                 "--disable-blink-features=AutomationControlled",
@@ -765,14 +789,12 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 "--disable-features=IsolateOrigins,site-per-process",
             ]
 
-            # ASS 使用标准 Chromium 默认参数，保留同源策略和站点隔离。
-            launch_kwargs = {"headless": RUN_HEADLESS, "args": [] if ass_mode else launch_args, **display}
-            if proxy_server:
-                launch_kwargs["proxy"] = {"server": proxy_server}
-
-            launch_kwargs["channel"] = _resolve_browser_channel()
-
+            # Only legacy local sessions retain their historical launch options.
+            if not ass_mode:
+                launch_kwargs["args"].extend(launch_args)
             browser = await p.chromium.launch(**launch_kwargs)
+            startup.browser_started(browser)
+            startup.begin("context")
 
             context_kwargs = _default_context_options()
             storage_state_arg = state_file
@@ -806,6 +828,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                     raise
             else:
                 context = await browser.new_context(storage_state=storage_state_arg, **context_kwargs)
+            startup.begin("page")
             seller_profile_cache = SellerProfileCache(
                 ttl_seconds=_get_seller_profile_cache_ttl(task_config)
             )
@@ -851,6 +874,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
 
             try:
                 failure_phase = "首页访问"
+                startup.begin("home_navigation")
                 # 步骤 0 - 模拟真实用户：先访问首页（重要的反检测措施）
                 log_time("步骤 0 - 模拟真实用户访问首页...")
                 await page.goto(
@@ -858,6 +882,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                     wait_until="domcontentloaded",
                     timeout=30000,
                 )
+                startup.begin("home_check")
                 log_time("[反爬] 在首页停留，模拟浏览...")
                 await random_sleep(1, 2)
 
@@ -866,6 +891,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 await random_sleep(1, 2)
 
                 await _check_site_access(page, homepage=True)
+                startup.finish(ready=True)
                 log_time("步骤 1 - 导航到搜索结果页...")
                 # 使用 'q' 参数构建正确的搜索URL，并进行URL编码
                 params = {"q": keyword}
@@ -1377,6 +1403,8 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
             except asyncio.CancelledError:
                 log_time("收到取消信号，正在终止当前爬虫任务...")
                 raise
+            except (RiskControlError, LoginRequiredError, SearchResultError):
+                raise
             except Exception as e:
                 if type(e).__name__ == "TargetClosedError":
                     if ass_mode:
@@ -1384,8 +1412,6 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                     log_time("浏览器已关闭，忽略后续异常（可能是任务被停止）。")
                     return processed_item_count
                 if failure_phase.startswith("初始搜索"):
-                    if isinstance(e, (LoginRequiredError, RiskControlError, SearchResultError)):
-                        raise
                     raise RuntimeError("browser_operation_failed") from None
                 if "passport.goofish.com" in str(e):
                     raise LoginRequiredError(
@@ -1394,6 +1420,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                 print(f"\n爬取过程中发生未知错误: {_public_error(e, ass_mode)}")
                 raise
             finally:
+                startup.finish()
                 if analysis_dispatcher is not None:
                     log_time("等待后台分析任务完成...")
                     await analysis_dispatcher.join()
@@ -1480,12 +1507,16 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
         last_state_path = state_path
         proxy_server = selected_proxy.value if selected_proxy else None
         if rotation_settings["account_enabled"]:
-            print(f"账号轮换：使用登录状态 {state_path}")
+            print("账号轮换：使用已选登录状态。")
         if rotation_settings["proxy_enabled"] and proxy_server:
-            print(f"IP 轮换：使用代理 {proxy_server}")
+            print("IP 轮换：使用已选代理。")
 
         try:
-            await _run_scrape_attempt(state_path, proxy_server)
+            startup = BrowserStartup(attempt=attempt, headless=RUN_HEADLESS, docker=RUNNING_IN_DOCKER)
+            try:
+                await _run_scrape_attempt(state_path, proxy_server, startup)
+            finally:
+                startup.finish()
             last_error = ""
             FAILURE_GUARD.record_success(task_name_for_guard)
             break
@@ -1497,6 +1528,10 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
         except SearchResultError:
             last_error = "site_search_invalid"
             print(f"无法确认商品列表或发布时间，阶段={failure_phase}。")
+            break
+        except BrowserChannelError:
+            last_error = "browser_channel_invalid"
+            print("BROWSER_CHANNEL 配置无效，已停止本轮任务。")
             break
         except BrowserDisplayError:
             last_error = "browser_display_unavailable"

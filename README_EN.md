@@ -184,9 +184,10 @@ cd web-ui && npm run build
 
 - `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL_NAME`: required AI model settings.
 - `PROXY_URL`: dedicated HTTP/SOCKS5 proxy for AI requests.
-- `RUN_HEADLESS`: whether the scraper runs headless; keep it `true` in Docker.
+- `RUN_HEADLESS` defaults to `true`. Set it to `false` for a headed browser. Docker uses a private Xvfb display if `DISPLAY` is unset.
 - `SERVER_PORT`: backend port, default `8000`.
-- `LOGIN_IS_EDGE`: use Edge instead of Chrome locally; Docker images do not bundle Edge and always run with Chromium.
+- `BROWSER_CHANNEL` selects an installed `chromium`, `chrome` or `msedge` browser. The standard image bundles Chromium only.
+- `LOGIN_IS_EDGE` selects Edge locally when no channel is specified. Docker defaults to Chromium.
 - `PCURL_TO_MOBILE`: convert desktop item URLs to mobile URLs.
 
 ### Notifications
