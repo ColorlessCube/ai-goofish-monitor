@@ -66,7 +66,7 @@ from src.services.item_analysis_dispatcher import (
 from src.services.price_filter import is_price_response
 from src.services.price_history_service import (
     build_market_reference,
-    load_reference_history,
+    load_reference_page,
     snapshot_watermark,
     record_market_snapshots,
 )
@@ -694,7 +694,6 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
     history_started = monotonic()
     history_limit = await asyncio.to_thread(snapshot_watermark)
     historical_snapshots = []
-    history_loaded = False
     links_started = monotonic()
     processed_links = await asyncio.to_thread(load_processed_link_keys, keyword)
     log_time(f"[TaskStartup] history_boundary_ms={int((links_started - history_started) * 1000)} "
@@ -768,7 +767,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
     async def _run_scrape_attempt(
         state_file: Optional[str], proxy_server: Optional[str], startup: BrowserStartup,
     ) -> int:
-        nonlocal failure_phase, processed_item_count, history_loaded, analysis_pending
+        nonlocal failure_phase, processed_item_count, analysis_pending
         stop_scraping = False
         failure_phase = "浏览器启动"
         runtime = BrowserRuntime(_resolve_browser_channel(), RUN_HEADLESS, RUNNING_IN_DOCKER)
@@ -1230,6 +1229,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                         )
                     )
 
+                    reference_page = None
                     total_items_on_page = len(basic_items)
                     for i, item_data in enumerate(basic_items, 1):
                         if debug_limit > 0 and processed_item_count >= debug_limit:
@@ -1249,18 +1249,23 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                         log_time(
                             f"[页内进度 {i}/{total_items_on_page}] 发现新商品，获取详情: {item_data['商品标题'][:30]}..."
                         )
-                        if not history_loaded:
+                        if reference_page is None:
                             failure_phase = "历史价格读取"
                             load_started = monotonic()
                             try:
-                                previous = await asyncio.to_thread(load_reference_history, keyword, history_limit)
+                                candidates = {
+                                    str(row.get("商品ID") or "") for row in basic_items
+                                    if get_link_unique_key(row["商品链接"]) not in processed_links
+                                }
+                                reference_page = await asyncio.to_thread(
+                                    load_reference_page, keyword, history_limit,
+                                    historical_snapshots, candidates,
+                                )
                             except Exception:
                                 raise PriceHistoryReadError() from None
-                            historical_snapshots[:0] = previous
-                            history_loaded = True
                             log_time(f"[TaskHistory] history_ms={int((monotonic() - load_started) * 1000)} "
-                                     f"rows={len(previous)}")
-                            del previous
+                                     f"rows={sum(map(len, reference_page.items.values()))} "
+                                     f"market_items={reference_page.summary['sample_count']}")
                         # --- 修改: 访问详情页前的等待时间，模拟用户在列表页上看了一会儿 ---
                         await random_sleep(2, 4)  # 原来是 (2, 4)
 
@@ -1369,7 +1374,7 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                                     keyword=keyword,
                                     item=item_data,
                                     current_market_items=basic_items,
-                                    historical_snapshots=historical_snapshots,
+                                    historical_snapshots=reference_page,
                                 )
                                 final_record["价格参考"] = price_reference
                                 final_record["price_insight"] = price_reference.get(

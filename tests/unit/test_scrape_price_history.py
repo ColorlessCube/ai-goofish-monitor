@@ -45,7 +45,7 @@ def test_idle_and_rejected_runs_skip_history_scan(browser_run, monkeypatch):
     s, guard, state, _ = browser_run
     loads = []
     monkeypatch.setattr(s, "snapshot_watermark", lambda: 999)
-    monkeypatch.setattr(s, "load_reference_history", lambda *a: loads.append(a))
+    monkeypatch.setattr(s, "load_reference_page", lambda *a: loads.append(a))
     assert asyncio.run(s.scrape_xianyu(task())).status == "success"
     state.overlay = "请使用正常浏览器访问闲鱼"
     assert asyncio.run(s.scrape_xianyu(task())).reason == "site_browser_rejected"
@@ -60,7 +60,7 @@ def test_quiet_page_still_records_market_observations(browser_run, monkeypatch):
         return [item]
     monkeypatch.setattr(s, "_parse_search_results_json", parse)
     monkeypatch.setattr(s, "load_processed_link_keys", lambda _: {s.get_link_unique_key(item["商品链接"])})
-    monkeypatch.setattr(s, "load_reference_history", lambda *a: 1 / 0)
+    monkeypatch.setattr(s, "load_reference_page", lambda *a: 1 / 0)
     monkeypatch.setattr(s, "record_market_snapshots", lambda **kw: recorded.extend(kw["items"]) or [])
     assert asyncio.run(s.scrape_xianyu(task())).status == "success"
     assert recorded == [item]
@@ -83,9 +83,12 @@ def test_first_new_item_loads_once_and_keeps_current_page(browser_run, monkeypat
                           "snapshot_time": "2026-12-17"} for row in kwargs["items"])
         return snapshots
 
-    def load(keyword, through_id):
+    def load(keyword, through_id, current, item_ids):
         events.append((keyword, through_id))
-        return [old]
+        assert item_ids == {"1", "2"}
+        return prices.ReferencePage(
+            {"sample_count": 2}, {"1": [old, current[0]], "2": [current[1]]}, current,
+        )
 
     async def close():
         pass
@@ -93,7 +96,7 @@ def test_first_new_item_loads_once_and_keeps_current_page(browser_run, monkeypat
     monkeypatch.setattr(s, "_parse_search_results_json", parse)
     monkeypatch.setattr(s, "snapshot_watermark", lambda: 41)
     monkeypatch.setattr(s, "record_market_snapshots", record)
-    monkeypatch.setattr(s, "load_reference_history", load)
+    monkeypatch.setattr(s, "load_reference_page", load)
     monkeypatch.setattr(page, "close", close, raising=False)
     monkeypatch.setattr(s.ItemAnalysisDispatcher, "submit", lambda self, job: submitted.append(job), raising=False)
     outcome = asyncio.run(s.scrape_xianyu(task()))
@@ -112,13 +115,13 @@ def test_history_read_error_neither_retries_browser_nor_changes_site_guard(brows
         return [{"商品链接": "https://www.goofish.com/item?id=1", "商品标题": "fixture"}]
 
     def fail(*args):
-        loads.append(args)
+        loads.append(args[:2])
         raise OSError("PRIVATE_DB_PATH")
 
     monkeypatch.setattr(s, "_parse_search_results_json", parse)
     monkeypatch.setattr(s, "snapshot_watermark", lambda: 41)
     monkeypatch.setattr(s, "record_market_snapshots", lambda **kwargs: [])
-    monkeypatch.setattr(s, "load_reference_history", fail)
+    monkeypatch.setattr(s, "load_reference_page", fail)
     settings = s._get_rotation_settings(task())
     monkeypatch.setattr(s, "_get_rotation_settings", lambda _: settings | {"proxy_retry_limit": 3})
     result = asyncio.run(s.scrape_xianyu(task()))
