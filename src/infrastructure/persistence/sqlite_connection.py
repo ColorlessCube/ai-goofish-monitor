@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from src.infrastructure.persistence.price_reference import migrate_price_reference
 from src.infrastructure.persistence.storage_names import DEFAULT_DATABASE_PATH
 
 
@@ -115,14 +116,6 @@ SCHEMA_STATEMENTS = (
     CREATE INDEX IF NOT EXISTS idx_results_filename_recommended
     ON result_items(result_filename, is_recommended, analysis_source, crawl_time DESC)
     """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_snapshots_keyword_time
-    ON price_snapshots(keyword_slug, snapshot_time DESC)
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_snapshots_keyword_item_time
-    ON price_snapshots(keyword_slug, item_id, snapshot_time DESC)
-    """,
 )
 
 
@@ -157,6 +150,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
     _migrate_task_identity(conn)
     _migrate_result_items_status(conn)
     conn.commit()
+    migrate_price_reference(conn)
 
 
 def _migrate_task_identity(conn: sqlite3.Connection) -> None:

@@ -7,6 +7,7 @@ import json
 import math
 import os
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime
 from statistics import median
 from typing import Any, Iterable, Optional
@@ -182,6 +183,97 @@ def load_reference_history(keyword: str, through_id: int) -> list[dict]:
             (normalize_keyword_slug(keyword), through_id),
         )
         return [dict(row) for row in cursor]
+
+
+@dataclass
+class ReferencePage:
+    """Statistics shared by the page, with exact observations for its candidates."""
+
+    summary: dict
+    items: dict[str, list[dict]]
+    market: list[dict]
+
+
+def _latest_before(conn, slug: str, through_id: int, current_ids: set[str]) -> list[dict]:
+    # Preserve first-appearance order for identical floating-point summaries.
+    # A concurrent scrape (or a backdated import) can move either endpoint.
+    rows = conn.execute("""
+        SELECT item_id, first_time, first_id, last_id, price
+        FROM price_reference_latest WHERE keyword_slug = ?
+    """, (slug,))
+    latest = []
+    for item_id, first_time, first_id, last_id, price in rows:
+        if first_id > through_id:
+            first = conn.execute("""
+                SELECT snapshot_time, id FROM price_snapshots INDEXED BY idx_price_item_cover
+                WHERE keyword_slug=? AND item_id=? AND id<=?
+                ORDER BY snapshot_time, id LIMIT 1
+            """, (slug, item_id, through_id)).fetchone()
+            if first is None:
+                continue
+            first_time, first_id = first
+        if last_id > through_id and item_id not in current_ids:
+            # The current run's records overwrite their own items below.
+            previous = conn.execute("""
+                SELECT price FROM price_snapshots INDEXED BY idx_price_item_cover
+                WHERE keyword_slug=? AND item_id=? AND id<=?
+                ORDER BY snapshot_time DESC, id DESC LIMIT 1
+            """, (slug, item_id, through_id)).fetchone()
+            if previous is None:
+                continue
+            price = previous[0]
+        latest.append((first_time, first_id, item_id, price))
+    return [{"item_id": item, "price": price} for _, _, item, price in sorted(latest)]
+
+
+def load_reference_page(
+    keyword: str, through_id: int, current: list[dict], item_ids: set[str],
+) -> ReferencePage:
+    """Read only this page's item histories and the compact per-keyword market."""
+    slug = normalize_keyword_slug(keyword)
+    items = defaultdict(list)
+    latest = []
+    market = []
+    if through_id:
+        with sqlite_connection() as conn:
+            conn.execute("BEGIN")  # one short read snapshot, never held during browser I/O
+            latest = _latest_before(conn, slug, through_id, {r["item_id"] for r in current})
+            ids = sorted(item_ids - {""})
+            for start in range(0, len(ids), 400):
+                group = ids[start:start + 400]
+                placeholders = ",".join("?" for _ in group)
+                rows = conn.execute(f"""
+                    SELECT item_id, price, snapshot_time, run_id
+                    FROM price_snapshots INDEXED BY idx_price_item_cover
+                    WHERE keyword_slug=? AND id<=? AND item_id IN ({placeholders})
+                    ORDER BY item_id, snapshot_time, id
+                """, (slug, through_id, *group))
+                for row in rows:
+                    items[row["item_id"]].append(dict(row))
+            if current:
+                run = current[-1]["run_id"]
+            else:
+                last = conn.execute("""
+                    SELECT run_id FROM price_snapshots WHERE keyword_slug=? AND id<=?
+                    ORDER BY snapshot_time DESC, id DESC LIMIT 1
+                """, (slug, through_id)).fetchone()
+                run = last[0] if last else None
+            # Include any pre-existing rows with the same second-resolution run id.
+            # Sort the tiny run in memory. ORDER BY on the whole keyword can
+            # make SQLite prefer a scan over the unique (slug, run, item) lookup.
+            market = [dict(row) for row in conn.execute("""
+                SELECT item_id, price, run_id, snapshot_time, id FROM price_snapshots
+                WHERE id IN (
+                    SELECT id FROM price_snapshots
+                    WHERE keyword_slug=? AND run_id=? AND id<=?
+                )
+            """, (slug, run, through_id))]
+            market.sort(key=lambda r: (r["snapshot_time"], r["id"]))
+    for row in current:
+        if row["item_id"] in item_ids:
+            items[row["item_id"]].append(row)
+    summary = _summarize_prices(_dedupe_latest(latest + current, "item_id"))
+    return ReferencePage(summary, dict(items), market + current)
 
 
 def load_price_snapshots(keyword: str) -> list[dict]:
@@ -365,7 +457,7 @@ def build_market_reference(
     keyword: str,
     item: dict,
     current_market_items: list[dict],
-    historical_snapshots: list[dict],
+    historical_snapshots: list[dict] | ReferencePage,
 ) -> dict:
     current_market_records = []
     for market_item in current_market_items:
@@ -375,10 +467,18 @@ def build_market_reference(
         current_market_records.append({"price": price})
 
     market_snapshot = _summarize_prices(current_market_records)
-    history_summary = _summarize_prices(_dedupe_latest(historical_snapshots, "item_id"))
+    item_id = str(item.get("商品ID") or "")
+    if isinstance(historical_snapshots, ReferencePage):
+        history_summary = dict(historical_snapshots.summary)
+        series = historical_snapshots.items.get(item_id, [])
+        market = historical_snapshots.market
+    else:
+        history_summary = _summarize_prices(_dedupe_latest(historical_snapshots, "item_id"))
+        series, market = historical_snapshots, None
     item_context = build_item_price_context(
-        historical_snapshots,
-        item_id=str(item.get("商品ID") or ""),
+        series,
+        market_snapshots=market,
+        item_id=item_id,
         current_price=parse_price_value(item.get("当前售价")),
     )
     return {
