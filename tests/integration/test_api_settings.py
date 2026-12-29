@@ -1,3 +1,4 @@
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -379,8 +380,12 @@ def test_notification_settings_fall_back_to_runtime_environment_when_env_file_mi
     assert sorted(payload["CONFIGURED_CHANNELS"]) == ["bark", "ntfy", "telegram"]
 
 
+@pytest.mark.parametrize(("endpoint", "model"), [
+    ("https://example.com/v1/", "demo-model"),
+    ("https://api.openai.com/v1", "gpt-6-luna"),
+])
 def test_ai_test_endpoint_falls_back_to_responses_when_chat_completions_api_404(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, endpoint, model
 ):
     _clear_settings_env(monkeypatch)
     env_file = tmp_path / ".env"
@@ -431,8 +436,8 @@ def test_ai_test_endpoint_falls_back_to_responses_when_chat_completions_api_404(
         "/api/settings/ai/test",
         json={
             "OPENAI_API_KEY": "demo",
-            "OPENAI_BASE_URL": "https://example.com/v1/",
-            "OPENAI_MODEL_NAME": "demo-model",
+            "OPENAI_BASE_URL": endpoint,
+            "OPENAI_MODEL_NAME": model,
         },
     )
 
@@ -444,3 +449,12 @@ def test_ai_test_endpoint_falls_back_to_responses_when_chat_completions_api_404(
     assert request_history[0][1]["messages"][0]["content"] == settings.AI_TEST_PROMPT
     assert request_history[1][0] == "responses"
     assert request_history[1][1]["input"][0]["content"][0]["text"] == settings.AI_TEST_PROMPT
+    chat, responses = (params for _, params in request_history)
+    if model == "gpt-6-luna":
+        assert chat["max_completion_tokens"] == settings.AI_TEST_MAX_OUTPUT_TOKENS
+        assert "max_tokens" not in chat
+        assert responses["reasoning"] == {"effort": "none"}
+    else:
+        assert chat["max_tokens"] == settings.AI_TEST_MAX_OUTPUT_TOKENS
+        assert "reasoning" not in responses
+    assert responses["max_output_tokens"] == settings.AI_TEST_MAX_OUTPUT_TOKENS

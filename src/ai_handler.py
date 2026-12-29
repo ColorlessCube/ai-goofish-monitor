@@ -22,6 +22,7 @@ from src.config import (
     IMAGE_DOWNLOAD_HEADERS,
     IMAGE_SAVE_DIR,
     TASK_IMAGE_DIR_PREFIX,
+    BASE_URL,
     MODEL_NAME,
     ENABLE_RESPONSE_FORMAT,
     client,
@@ -85,6 +86,8 @@ def _build_debug_request_summary(api_mode: str, request_params: dict) -> dict:
         summary["temperature"] = request_params["temperature"]
     if "max_output_tokens" in request_params:
         summary["max_output_tokens"] = request_params["max_output_tokens"]
+    if "max_completion_tokens" in request_params:
+        summary["max_completion_tokens"] = request_params["max_completion_tokens"]
     if "max_tokens" in request_params:
         summary["max_tokens"] = request_params["max_tokens"]
     if "text" in request_params:
@@ -395,6 +398,7 @@ async def get_ai_analysis(product_data, image_paths=None, prompt_text="", *, req
             request_params = build_ai_request_params(
                 api_mode,
                 model=MODEL_NAME,
+                base_url=BASE_URL,
                 messages=messages,
                 temperature=current_temperature,
                 max_output_tokens=4000,

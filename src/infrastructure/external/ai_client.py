@@ -200,6 +200,7 @@ class AIClient:
             request_params = build_ai_request_params(
                 api_mode,
                 model=self.settings.model_name,
+                base_url=getattr(self.settings, "base_url", None),
                 messages=messages,
                 temperature=temperature,
                 max_output_tokens=max_output_tokens,
