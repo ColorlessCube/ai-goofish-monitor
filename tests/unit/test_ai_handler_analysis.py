@@ -241,3 +241,28 @@ def test_get_ai_analysis_uses_first_json_object_when_model_returns_multiple_obje
 
     assert result["is_recommended"] is True
     assert result["reason"] == "first"
+
+
+def test_official_luna_image_analysis_uses_new_parameters_first_try(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    image = tmp_path / "test.jpg"
+    image.write_bytes(b"test")
+    requests = []
+
+    async def capture(**params):
+        requests.append(params)
+        return SimpleNamespace(output_text=(
+            '{"prompt_version":"v1","is_recommended":false,'
+            '"reason":"test","risk_tags":[],"criteria_analysis":{"seller_type":"unknown"}}'
+        ))
+
+    monkeypatch.setattr(ai_handler, "client", _build_fake_client(capture))
+    monkeypatch.setattr(ai_handler, "BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setattr(ai_handler, "MODEL_NAME", "gpt-6-luna")
+    result = asyncio.run(ai_handler.get_ai_analysis({}, [str(image)], "请输出 JSON"))
+    assert result["is_recommended"] is False
+    assert len(requests) == 1
+    params = requests[0]
+    assert params["max_completion_tokens"] == 4000
+    assert "max_tokens" not in params and "temperature" not in params
+    assert params["messages"][0]["content"][0]["type"] == "image_url"

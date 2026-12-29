@@ -105,6 +105,7 @@ def build_ai_request_params(
     api_mode: str,
     *,
     model: str,
+    base_url: str | None = None,
     messages: Iterable[Dict[str, Any]],
     temperature: float | None = None,
     max_output_tokens: int | None = None,
@@ -112,7 +113,17 @@ def build_ai_request_params(
 ) -> Dict[str, Any]:
     """根据 API 模式构建请求参数。"""
     request_params = {"model": model}
+    # Scope the parameter change to the verified endpoint. Compatible gateways
+    # can use the same model alias with different token and sampling options.
+    official_luna = (
+        model == "gpt-6-luna"
+        and (base_url or "").rstrip("/") == "https://api.openai.com/v1"
+    )
+    if official_luna:
+        temperature = None
     if api_mode == RESPONSES_API_MODE:
+        if official_luna:
+            request_params["reasoning"] = {"effort": "none"}
         request_params["input"] = build_responses_input(messages)
         if max_output_tokens is not None:
             request_params["max_output_tokens"] = max_output_tokens
@@ -122,8 +133,11 @@ def build_ai_request_params(
 
     if api_mode == CHAT_COMPLETIONS_API_MODE:
         request_params["messages"] = copy.deepcopy(list(messages))
+        if official_luna:
+            request_params["reasoning_effort"] = "none"
         if max_output_tokens is not None:
-            request_params["max_tokens"] = max_output_tokens
+            limit_key = "max_completion_tokens" if official_luna else "max_tokens"
+            request_params[limit_key] = max_output_tokens
         if temperature is not None:
             request_params["temperature"] = temperature
         return add_json_response_format(request_params, enable_json_output)

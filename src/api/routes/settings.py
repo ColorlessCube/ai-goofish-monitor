@@ -334,6 +334,7 @@ async def test_ai_settings(settings: dict):
                 build_ai_request_params(
                     api_mode,
                     model=model_name,
+                    base_url=client_params["base_url"],
                     messages=messages,
                     max_output_tokens=AI_TEST_MAX_OUTPUT_TOKENS,
                 ),
@@ -349,6 +350,7 @@ async def test_ai_settings(settings: dict):
                 build_ai_request_params(
                     api_mode,
                     model=model_name,
+                    base_url=client_params["base_url"],
                     messages=messages,
                     max_output_tokens=AI_TEST_MAX_OUTPUT_TOKENS,
                 ),
